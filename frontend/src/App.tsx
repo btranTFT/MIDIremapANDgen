@@ -41,7 +41,6 @@ function App() {
   const [file, setFile] = useState<File | null>(null);
   const [soundfont, setSoundfont] = useState<SoundfontId>('snes');
   const [mode, setMode] = useState<RemasterMode>('baseline');
-  const [mlDuration, setMlDuration] = useState<15 | 30>(15);
   const [advancedEnabled, setAdvancedEnabled] = useState(false);
   const [analysis, setAnalysis] = useState<AdvancedAnalysisResult | null>(null);
   const [channelOverrides, setChannelOverrides] = useState<Record<string, ChannelOverride>>({});
@@ -239,9 +238,6 @@ function App() {
       if (sourceStyle) {
         formData.append('source_style', sourceStyle);
       }
-      if (mode === 'ml') {
-        formData.append('duration', String(mlDuration));
-      }
       if (mode === 'baseline' && advancedEnabled && analysis) {
         formData.append('request_id', analysis.request_id);
         formData.append('channel_overrides', JSON.stringify(channelOverrides));
@@ -373,7 +369,6 @@ function App() {
                 file={file}
             soundfont={soundfont}
             mode={mode}
-            mlDuration={mlDuration}
             advancedEnabled={advancedEnabled}
             advancedReady={Boolean(analysis)}
             loading={loading || applyingMidi}
@@ -401,7 +396,6 @@ function App() {
                 setChannelOverrides({});
               }
             }}
-            onMlDurationChange={setMlDuration}
             onSoundfontChange={nextSoundfont => {
               setSoundfont(nextSoundfont);
               setAnalysis(null);

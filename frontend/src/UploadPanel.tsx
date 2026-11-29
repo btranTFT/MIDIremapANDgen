@@ -17,7 +17,7 @@ const MODE_BASELINE_TOOLTIP =
   'Remap MIDI channels to a console soundfont only. Fast, deterministic, no GPU. You get remapped MIDI + rendered audio.';
 
 const MODE_ML_TOOLTIP =
-  'Generate 15 or 30 seconds with MusicGen conditioned on the uploaded MIDI.'
+  'Generate full-length audio with MusicGen Melody conditioned on the remapped MP3.';
 
 const SOUNDFONT_TOOLTIPS: Record<
   SoundfontId,
@@ -33,7 +33,6 @@ export interface UploadPanelProps {
   file: File | null;
   soundfont: SoundfontId;
   mode: RemasterMode;
-  mlDuration: 15 | 30;
   advancedEnabled: boolean;
   advancedReady: boolean;
   loading: boolean;
@@ -48,7 +47,6 @@ export interface UploadPanelProps {
   onFileChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onUpload: () => void;
   onModeChange: (mode: RemasterMode) => void;
-  onMlDurationChange: (duration: 15 | 30) => void;
   onSoundfontChange: (id: SoundfontId) => void;
   onAdvancedToggle: (value: boolean) => void;
 }
@@ -57,7 +55,6 @@ export function UploadPanel({
   file,
   soundfont,
   mode,
-  mlDuration,
   advancedEnabled,
   advancedReady,
   loading,
@@ -71,7 +68,6 @@ export function UploadPanel({
   onFileChange,
   onUpload,
   onModeChange,
-  onMlDurationChange,
   onSoundfontChange,
   onAdvancedToggle,
   maxUploadBytes,
@@ -222,11 +218,8 @@ export function UploadPanel({
 
       {mode === 'ml' && (
         <div className="upload-group field">
-          <span className="field__label">Output length</span>
-          <select className="text-input" value={mlDuration} onChange={e => onMlDurationChange(Number(e.target.value) as 15 | 30)} disabled={loading}>
-            <option value={15}>15 seconds</option>
-            <option value={30}>30 seconds</option>
-          </select>
+          <span className="field__label">Full-length generation</span>
+          <p className="hint hint--inline">MusicGen Melody generates audio matching the conditioning MP3 length.</p>
         </div>
       )}
 

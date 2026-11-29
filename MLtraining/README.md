@@ -33,9 +33,15 @@ Models are loaded lazily and fine-tuned engines are isolated by soundfont.
 
 `/api/ml/health?soundfont=nds` reports checkpoint availability and path, whether
 the currently selected checkpoint is loaded in a cached engine, and whether
-discovery would fall back to the base model. Generation metadata also reports
-these fields; its `fallback_to_base` reflects whether weights were actually
-loaded for that generation.
+discovery would fall back to the base model or an explicit fallback has occurred.
+Generation metadata also reports these fields; its `fallback_to_base` reflects
+whether weights were actually loaded for that generation.
+
+Checkpoint keys and tensor shapes must match the selected Melody architecture.
+An incompatible checkpoint fails with `CHECKPOINT_INCOMPATIBLE` and must be
+retrained from the same Melody model. Set `MUSICGEN_ALLOW_BASE_FALLBACK=true`
+only when deliberately testing with base Melody weights; the warning and
+fallback are recorded in the result.
 
 ## Training new models
 
@@ -51,7 +57,8 @@ When training a new model for a soundfont:
 - Melody model: `facebook/musicgen-melody` for MIDI-conditioned generation;
   `MUSICGEN_MELODY_MODEL_NAME` can override it with a compatible melody model
 - Checkpoint contains: Language model state dict only
-- Backend loads base MusicGen, then applies checkpoint weights via `lm.load_state_dict()`
+- Backend validates all checkpoint keys and tensor shapes before applying weights
+  via `lm.load_state_dict()`.
 - Base-model inference engines are shared across soundfonts; checkpoint-backed
   engines are isolated by soundfont.
 

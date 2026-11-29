@@ -123,7 +123,7 @@ def test_model_loading_retries_after_failure_and_reuses_success(monkeypatch):
     assert len(calls) == 2
 
 
-@pytest.mark.parametrize("duration", [15, 30])
+@pytest.mark.parametrize("duration", [12, 45])
 def test_audio_inference_uses_chroma_only(monkeypatch, tmp_path, duration):
     class Tensor:
         def __init__(self, value):
@@ -142,17 +142,22 @@ def test_audio_inference_uses_chroma_only(monkeypatch, tmp_path, duration):
         def numpy(self):
             return self.value
 
+        def __getitem__(self, key):
+            return Tensor(self.value[key])
+
     calls = []
 
     class MelodyModel:
         sample_rate = 4
+        max_duration = 30
 
         def set_generation_params(self, **kwargs):
             assert kwargs["duration"] == duration
+            assert kwargs["extend_stride"] == 18
 
         def generate_with_chroma(self, **kwargs):
             calls.append(kwargs)
-            return [Tensor(np.zeros((1, duration * self.sample_rate)))]
+            return [Tensor(np.zeros((1, duration * self.sample_rate + 4)))]
 
         def generate(self, **kwargs):
             pytest.fail("Unconditioned generation must not be called")
@@ -162,7 +167,7 @@ def test_audio_inference_uses_chroma_only(monkeypatch, tmp_path, duration):
     monkeypatch.setattr(ml_inference, "torch", SimpleNamespace(
         from_numpy=Tensor, inference_mode=nullcontext,
     ))
-    monkeypatch.setattr(ml_inference.sf, "read", lambda *args, **kwargs: (np.zeros((4, 1)), 4))
+    monkeypatch.setattr(ml_inference.sf, "read", lambda *args, **kwargs: (np.zeros((duration * 4, 1)), 4))
     monkeypatch.setattr(ml_inference.sf, "write", lambda path, audio, rate: written.append((path, audio.shape, rate)))
     decoded = []
     monkeypatch.setattr(ml_inference, "decode_mp3_to_wav", lambda source, target: decoded.append((source, target)))
@@ -172,12 +177,73 @@ def test_audio_inference_uses_chroma_only(monkeypatch, tmp_path, duration):
     engine.model = MelodyModel()
     engine.config = {"duration": 15, "top_k": 250, "top_p": 0.0, "temperature": 1.0}
 
-    assert engine.generate_from_audio(tmp_path / "prompt.mp3", output, generation_duration_s=duration) == output
+    result = engine.generate_from_audio(tmp_path / "prompt.mp3", output)
+    assert result.path == output
+    assert result.conditioning_duration_seconds == duration
+    assert result.generated_duration_seconds == duration
+    assert result.generation_strategy == ("extended" if duration > 30 else "standard")
+    assert result.extend_stride == 18
     assert decoded == [(tmp_path / "prompt.mp3", tmp_path / "prompt_decoded.wav")]
     assert len(calls) == 1
-    assert calls[0]["melody_wavs"].shape == (1, 1, 4)
+    assert calls[0]["melody_wavs"].shape == (1, 1, duration * 4)
     assert calls[0]["melody_sample_rate"] == 4
+    assert calls[0]["descriptions"] == [None]
     assert written == [(str(output), (duration * 4, 1), 4)]
+
+
+def test_full_length_generated_wav_matches_decoded_conditioning(monkeypatch, tmp_path):
+    class Tensor:
+        def __init__(self, value):
+            self.value = np.asarray(value)
+            self.shape = self.value.shape
+
+        def unsqueeze(self, axis):
+            return Tensor(np.expand_dims(self.value, axis))
+
+        def to(self, device):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.value
+
+        def __getitem__(self, key):
+            return Tensor(self.value[key])
+
+    calls = {}
+
+    class MelodyModel:
+        sample_rate = 8000
+        max_duration = 30
+
+        def set_generation_params(self, **kwargs):
+            calls["params"] = kwargs
+
+        def generate_with_chroma(self, **kwargs):
+            calls["chroma"] = kwargs
+            return [Tensor(np.zeros((1, 45 * self.sample_rate + 10), dtype=np.float32))]
+
+    def decode(source, target):
+        ml_inference.sf.write(str(target), np.zeros(45 * 8000, dtype=np.float32), 8000)
+
+    monkeypatch.setattr(ml_inference, "decode_mp3_to_wav", decode)
+    monkeypatch.setattr(ml_inference, "torch", SimpleNamespace(from_numpy=Tensor, inference_mode=nullcontext))
+    engine = object.__new__(ml_inference.MusicGenInference)
+    engine.soundfont_id = "nds"
+    engine.device = "cpu"
+    engine.model = MelodyModel()
+    engine.config = {"top_k": 250, "top_p": 0.0, "temperature": 1.0}
+    result = engine.generate_from_audio(tmp_path / "remapped.mp3", tmp_path / "generated.wav")
+
+    assert calls["params"]["duration"] == 45
+    assert calls["params"]["extend_stride"] == 18
+    assert calls["chroma"]["descriptions"] == [None]
+    assert calls["chroma"]["melody_wavs"].shape == (1, 1, 45 * 8000)
+    assert result.generation_strategy == "extended"
+    assert ml_inference.sf.info(str(result.path)).duration == 45
+    assert result.generated_duration_seconds == result.conditioning_duration_seconds == 45
 
 
 def test_cuda_diagnostics_tolerate_unavailable_memory_stats(monkeypatch):

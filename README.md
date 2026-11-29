@@ -143,7 +143,7 @@ MIDIremapANDgen/
 ## Modes
 
 - **Baseline**: MIDI → analysis & remap → FluidSynth → WAV → LAME → MP3. No ML; only backend `requirements.txt` and FluidSynth/LAME needed.
-- **ML**: The baseline mapper remaps the uploaded MIDI, renders it with the selected SoundFont, and encodes an MP3. MusicGen Melody decodes that MP3 for conditioning and generates a final MP3. Output duration is 15 or 30 seconds; checkpoints are optional.
+- **ML**: The baseline mapper remaps the uploaded MIDI, renders it with the selected SoundFont, and encodes an MP3. MusicGen Melody decodes that MP3 for conditioning and generates a full-length final MP3. Compatible checkpoints are optional.
 
 ---
 
@@ -208,7 +208,9 @@ To use the **ML** mode in the app:
    `py -3.11 -m uvicorn src.api:app --host 0.0.0.0 --port 8001`
 4. Fine-tuned checkpoints such as `best_model_snes.pt` may be placed in `MLtraining/` as described in [MLtraining/README.md](MLtraining/README.md). They are optional; the base melody model works without a checkpoint.
 
-In the frontend, select **ML (MusicGen)**, upload a MIDI file, select a soundfont and a 15- or 30-second output. The remapped MIDI and conditioning MP3 can be downloaded from the result. LAME is required for MP3 encoding and decoding.
+In the frontend, select **ML (MusicGen)**, upload a MIDI file, and select a soundfont. The generated length follows the remapped MP3; longer audio uses extended generation and may take substantially more time and memory. The remapped MIDI and conditioning MP3 can be downloaded from the result. LAME is required for MP3 encoding and decoding.
+
+Checkpoints must match the configured MusicGen Melody architecture. An incompatible checkpoint fails with `CHECKPOINT_INCOMPATIBLE`; retrain it from the same Melody architecture. For testing only, set `MUSICGEN_ALLOW_BASE_FALLBACK=true` to use the base Melody model instead, with a warning and explicit provenance.
 
 Training (local or Colab) is documented in `MLtraining/` and uses the scripts in `MLtraining/` and `MLcolabtraining/`.
 PS2 training scripts and existing assets remain as historical research material;
@@ -259,7 +261,7 @@ CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
 # ML Configuration (optional, only needed for ML mode)
 # MUSICGEN_CHECKPOINT_PATH=path/to/checkpoint/{soundfont}.pt
 # MUSICGEN_MELODY_MODEL_NAME=facebook/musicgen-melody
-# MUSICGEN_DURATION=15.0
+# MUSICGEN_ALLOW_BASE_FALLBACK=false
 # MUSICGEN_DEVICE=cuda
 # MUSICGEN_TOP_K=250
 # MUSICGEN_TOP_P=0.0
@@ -299,7 +301,7 @@ Environment variables:
 
 - **`BUILD_MODE`**: Set to `"commercial"` to disable GPL soundfonts
 
-- **ML config** (optional): `MUSICGEN_CHECKPOINT_PATH`, `MUSICGEN_MELODY_MODEL_NAME`, `MUSICGEN_DURATION`, `MUSICGEN_DEVICE`, `MUSICGEN_TOP_K`, `MUSICGEN_TOP_P`, `MUSICGEN_TEMPERATURE`. The melody model is used for MIDI-conditioned generation.
+- **ML config** (optional): `MUSICGEN_CHECKPOINT_PATH`, `MUSICGEN_MELODY_MODEL_NAME`, `MUSICGEN_ALLOW_BASE_FALLBACK`, `MUSICGEN_DEVICE`, `MUSICGEN_TOP_K`, `MUSICGEN_TOP_P`, `MUSICGEN_TEMPERATURE`. The melody model is used for MIDI-conditioned generation.
 
 **Example `backend/.env`:**
 ```bash
@@ -308,7 +310,6 @@ CORS_ORIGINS=https://your-app.example.com
 
 # Optional ML config
 MUSICGEN_DEVICE=cuda
-MUSICGEN_DURATION=15.0
 # Optional model selection:
 # MUSICGEN_MELODY_MODEL_NAME=facebook/musicgen-melody
 ```
@@ -477,15 +478,10 @@ ML installation, use `INSTALL_ML=1 bash scripts/start.sh` on macOS/Linux or
 - Try a simpler/shorter MIDI file
 - Check file isn't malformed (open in a MIDI editor)
 
-### ML generation timeout
+### Slow ML generation
 
-**Symptoms**: Error "ML generation timed out after 10 minutes"
-
-**Solutions**:
-- MIDI file may be too long for ML generation
-- Check GPU availability (ML runs faster on CUDA)
-- Try Baseline mode for very long files
-- Choose the 15-second option for faster generation; requests are limited to 15 or 30 seconds
+Full-length generation can take considerable time and memory, especially on CPU.
+Check GPU availability or try Baseline mode for long files.
 
 ---
 

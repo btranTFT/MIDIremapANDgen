@@ -16,6 +16,7 @@ from src.audio_renderer import ConditioningDecodeError, get_tool_versions, rende
 from src.instrument_mapper import get_channel_classifications, remap_midi
 from src.log_events import log_event
 from src.ml_inference import (
+    CheckpointIncompatibleError,
     check_ml_dependencies,
     get_checkpoint_path,
     get_device_diagnostics,
@@ -34,7 +35,6 @@ from src.schema import (
 from src.soundfonts import get_soundfont_path, list_soundfonts
 
 router = APIRouter()
-_GENERATION_TIMEOUT_SECONDS = 1800.0
 _generation_lock = asyncio.Lock()
 _jobs: dict[str, dict] = {}
 _job_tasks: set[asyncio.Task] = set()
@@ -128,14 +128,12 @@ async def ml_available_soundfonts():
     }
 
 
-async def _prepare_ml_request(file, soundfont, duration):
-    from src.api import create_workspace
+async def _prepare_ml_request(file, soundfont):
+    from src.api import _active_ml_workspaces, create_workspace
     
     # Validate soundfont
     soundfont = validate_soundfont_id(soundfont)
 
-    if duration not in {15, 30}:
-        raise HTTPException(400, detail=error_body("duration must be 15 or 30 seconds.", code="INVALID_DURATION"))
     if file is None:
         raise HTTPException(400, detail=error_body("A MIDI file is required for ML generation.", code="MISSING_INPUT"))
 
@@ -168,6 +166,7 @@ async def _prepare_ml_request(file, soundfont, duration):
         )
 
     workspace = create_workspace()
+    _active_ml_workspaces.add(workspace)
     input_basename = safe_midi_input_basename(file.filename or "input.mid")
     input_path = workspace / input_basename
 
@@ -191,9 +190,15 @@ async def _prepare_ml_request(file, soundfont, duration):
                 output_file.write(chunk)
         return workspace, input_basename, soundfont
     except HTTPException:
+        _active_ml_workspaces.discard(workspace)
+        shutil.rmtree(workspace, ignore_errors=True)
+        raise
+    except asyncio.CancelledError:
+        _active_ml_workspaces.discard(workspace)
         shutil.rmtree(workspace, ignore_errors=True)
         raise
     except Exception as exc:
+        _active_ml_workspaces.discard(workspace)
         shutil.rmtree(workspace, ignore_errors=True)
         raise HTTPException(
             500,
@@ -201,8 +206,8 @@ async def _prepare_ml_request(file, soundfont, duration):
         )
 
 
-async def _generate_ml(workspace, input_basename, soundfont, duration, started_at, prepared_at, job=None):
-    from src.api import _schedule_cleanup
+async def _generate_ml(workspace, input_basename, soundfont, started_at, prepared_at, job=None):
+    from src.api import _active_ml_workspaces, _schedule_cleanup
 
     input_path = workspace / input_basename
     try:
@@ -238,6 +243,9 @@ async def _generate_ml(workspace, input_basename, soundfont, duration, started_a
             stage_started = time.perf_counter()
             inference = await asyncio.to_thread(get_inference_engine, soundfont, conditioning_type="audio")
             await asyncio.to_thread(inference.load_model)
+            checkpoint_warning = getattr(inference, "checkpoint_warning", None)
+            if checkpoint_warning:
+                processing_logs.append(log_event("warn", "checkpoint", checkpoint_warning))
             timings["model_loading"] = time.perf_counter() - stage_started
             device = str(getattr(inference, "device", "cpu"))
             gpu_before = await asyncio.to_thread(get_device_diagnostics, device)
@@ -255,25 +263,17 @@ async def _generate_ml(workspace, input_basename, soundfont, duration, started_a
                 loop.call_soon_threadsafe(report)
 
             generation = asyncio.create_task(asyncio.to_thread(
-                inference.generate_from_audio, conditioning.audio_path, output_wav_path, None, duration, on_decoded
+                inference.generate_from_audio, conditioning.audio_path, output_wav_path, on_decoded
             ))
             try:
-                generated_path = await asyncio.wait_for(
-                    asyncio.shield(generation), timeout=_GENERATION_TIMEOUT_SECONDS
-                )
-            except asyncio.TimeoutError:
+                generated = await asyncio.shield(generation)
+            except asyncio.CancelledError:
                 try:
                     await generation
-                except Exception:
-                    pass
-                await asyncio.to_thread(release_cuda_cache, device)
-                raise HTTPException(
-                    500,
-                    detail=error_body(
-                        "ML generation timed out after 30 minutes. Try a shorter MIDI file or check GPU availability.",
-                        code="ML_GENERATION_TIMEOUT",
-                    ),
-                )
+                finally:
+                    await asyncio.to_thread(release_cuda_cache, device)
+                    shutil.rmtree(workspace, ignore_errors=True)
+                raise
             except Exception:
                 await asyncio.to_thread(release_cuda_cache, device)
                 raise
@@ -285,8 +285,8 @@ async def _generate_ml(workspace, input_basename, soundfont, duration, started_a
         _set_stage(job, "encoding", 85, "Encoding generated audio")
         stage_started = time.perf_counter()
         from src.audio_renderer import convert_to_mp3
-        output_mp3_path = generated_path.with_suffix(".mp3")
-        await asyncio.to_thread(convert_to_mp3, generated_path, output_mp3_path)
+        output_mp3_path = generated.path.with_suffix(".mp3")
+        await asyncio.to_thread(convert_to_mp3, generated.path, output_mp3_path)
         timings["audio_encoding"] = time.perf_counter() - stage_started
         processing_logs.append(log_event("info", "encode", "Final ML MP3 created"))
 
@@ -309,6 +309,11 @@ async def _generate_ml(workspace, input_basename, soundfont, duration, started_a
             "fallback_to_base": not inference.checkpoint_loaded,
             "model_name": inference.model_name,
             "checkpoint_loaded": inference.checkpoint_loaded,
+            "checkpoint_warning": checkpoint_warning,
+            "conditioning_duration_seconds": generated.conditioning_duration_seconds,
+            "generated_duration_seconds": generated.generated_duration_seconds,
+            "generation_strategy": generated.generation_strategy,
+            "extend_stride": generated.extend_stride,
             "timings_seconds": timings,
             "gpu_diagnostics": {
                 "selected_device": gpu_before["selected_device"],
@@ -338,7 +343,10 @@ async def _generate_ml(workspace, input_basename, soundfont, duration, started_a
             "checkpoint": provenance["checkpoint"],
             "checkpoint_loaded": inference.checkpoint_loaded,
             "timings_seconds": timings,
-            "duration_seconds": duration,
+            "conditioning_duration_seconds": generated.conditioning_duration_seconds,
+            "generated_duration_seconds": generated.generated_duration_seconds,
+            "generation_strategy": generated.generation_strategy,
+            "extend_stride": generated.extend_stride,
             "visualization": None,
             "method": "musicgen_ml",
             "logs": processing_logs,
@@ -346,6 +354,12 @@ async def _generate_ml(workspace, input_basename, soundfont, duration, started_a
             "metadata": provenance,
         }
 
+    except CheckpointIncompatibleError as exc:
+        shutil.rmtree(workspace, ignore_errors=True)
+        raise HTTPException(422, detail=error_body(
+            str(exc), code="CHECKPOINT_INCOMPATIBLE", headline="Incompatible MusicGen checkpoint",
+            next_step="Retrain the checkpoint using the same MusicGen Melody architecture, or explicitly enable base-model fallback.",
+        )) from exc
     except ConditioningDecodeError as exc:
         shutil.rmtree(workspace, ignore_errors=True)
         raise HTTPException(500, detail=error_body("Could not decode the remapped MP3 for MusicGen.", code="CONDITIONING_DECODE_FAILED", debug=str(exc))) from exc
@@ -362,13 +376,15 @@ async def _generate_ml(workspace, input_basename, soundfont, duration, started_a
                 debug=str(e),
             ),
         )
+    finally:
+        _active_ml_workspaces.discard(workspace)
 
 
-async def _run_job(job, workspace, input_basename, soundfont, duration, started_at, prepared_at):
+async def _run_job(job, workspace, input_basename, soundfont, started_at, prepared_at):
     job.update(status="running")
     try:
         result = await _generate_ml(
-            workspace, input_basename, soundfont, duration, started_at, prepared_at, job
+            workspace, input_basename, soundfont, started_at, prepared_at, job
         )
         job.update(status="complete", stage="complete", progress=100, message="Generation complete", result=result)
     except Exception as exc:
@@ -384,26 +400,24 @@ async def _run_job(job, workspace, input_basename, soundfont, duration, started_
 async def remaster_ml(
     file: UploadFile | None = File(None),
     soundfont: str = Form("snes"),
-    duration: int = Form(15),
 ):
     """Generate audio using MusicGen conditioned on a MIDI file."""
     started_at = time.perf_counter()
     workspace, input_basename, soundfont = await _prepare_ml_request(
-        file, soundfont, duration
+        file, soundfont
     )
     prepared_at = time.perf_counter()
-    return await _generate_ml(workspace, input_basename, soundfont, duration, started_at, prepared_at)
+    return await _generate_ml(workspace, input_basename, soundfont, started_at, prepared_at)
 
 
 @router.post("/remaster_ml/jobs", status_code=202)
 async def submit_ml_job(
     file: UploadFile | None = File(None),
     soundfont: str = Form("snes"),
-    duration: int = Form(15),
 ):
     started_at = time.perf_counter()
     workspace, input_basename, soundfont = await _prepare_ml_request(
-        file, soundfont, duration
+        file, soundfont
     )
     prepared_at = time.perf_counter()
     job_id = uuid.uuid4().hex
@@ -411,7 +425,7 @@ async def submit_ml_job(
            "message": "Queued for generation", "error": None, "result": None}
     _jobs[job_id] = job
     task = asyncio.create_task(_run_job(
-        job, workspace, input_basename, soundfont, duration, started_at, prepared_at
+        job, workspace, input_basename, soundfont, started_at, prepared_at
     ))
     _job_tasks.add(task)
     task.add_done_callback(_job_tasks.discard)

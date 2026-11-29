@@ -93,6 +93,9 @@ def test_checkpoint_diagnostics_distinguish_discovery_and_loading(monkeypatch, t
     engine.checkpoint_loaded = True
     engine.checkpoint_path = checkpoint
     assert ml_inference.get_ml_diagnostics("nds")["checkpoint_loaded"] is True
+    engine.checkpoint_loaded = False
+    engine.fallback_to_base = True
+    assert ml_inference.get_ml_diagnostics("nds")["fallback_to_base"] is True
     other_style = ml_inference.get_ml_diagnostics("gba")
     assert other_style["checkpoint_available"] is False
     assert other_style["checkpoint_path"] is None

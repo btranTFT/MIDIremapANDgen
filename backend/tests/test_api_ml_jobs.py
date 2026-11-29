@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import threading
 import time
 
@@ -55,12 +56,12 @@ class FakeInference:
     def generate_from_text(self, *args, **kwargs):
         pytest.fail("ML requests must never invoke text generation")
 
-    def generate_from_audio(self, prompt_path, output_path, descriptions, duration, on_decoded=None):
+    def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
         assert prompt_path.exists()
         if on_decoded:
             on_decoded()
         output_path.write_bytes(b"mock wav")
-        return output_path
+        return ml_inference.AudioGenerationResult(output_path, 45.0, 45.0, "extended", 18.0)
 
 
 def wait_for_job(client, job_id, statuses=("complete", "failed")):
@@ -135,26 +136,16 @@ def test_ml_requires_midi_file(ml_client, endpoint):
     assert response.json()["code"] == "MISSING_INPUT"
 
 
-@pytest.mark.parametrize("duration", [15, 30])
-def test_ml_duration_reaches_audio_generation(ml_client, monkeypatch, duration):
-    observed = []
-
-    class DurationInference(FakeInference):
-        def generate_from_audio(self, prompt_path, output_path, descriptions, duration, on_decoded=None):
-            observed.append(duration)
-            return super().generate_from_audio(prompt_path, output_path, descriptions, duration, on_decoded)
-
-    monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: DurationInference())
-    response = ml_client.post("/api/remaster_ml", data={"duration": str(duration)})
+def test_ml_result_reports_full_length_generation(ml_client, monkeypatch):
+    monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: FakeInference())
+    response = ml_client.post("/api/remaster_ml")
     assert response.status_code == 200
-    assert response.json()["duration_seconds"] == duration
-    assert observed == [duration]
-
-
-def test_ml_rejects_unsupported_duration(ml_client):
-    response = ml_client.post("/api/remaster_ml", data={"duration": "20"})
-    assert response.status_code == 400
-    assert response.json()["code"] == "INVALID_DURATION"
+    result = response.json()
+    for data in (result, result["metadata"]):
+        assert data["conditioning_duration_seconds"] == 45.0
+        assert data["generated_duration_seconds"] == 45.0
+        assert data["generation_strategy"] == "extended"
+        assert data["extend_stride"] == 18.0
 
 
 @pytest.mark.parametrize("loaded", [False, True])
@@ -173,6 +164,46 @@ def test_generation_metadata_reports_checkpoint_and_actual_fallback(ml_client, m
     assert metadata["checkpoint_path"] == str(checkpoint)
     assert metadata["checkpoint_loaded"] is loaded
     assert metadata["fallback_to_base"] is not loaded
+
+
+@pytest.mark.parametrize("endpoint", ["/api/remaster_ml", "/api/remaster_ml/jobs"])
+def test_incompatible_checkpoint_returns_structured_error(ml_client, monkeypatch, endpoint):
+    class IncompatibleInference(FakeInference):
+        def load_model(self):
+            raise ml_inference.CheckpointIncompatibleError(
+                "The checkpoint was trained for a different MusicGen architecture. "
+                "The current runtime model is facebook/musicgen-melody. "
+                "The checkpoint must be retrained from the same Melody architecture."
+            )
+
+    monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: IncompatibleInference())
+    response = ml_client.post(endpoint)
+    if endpoint.endswith("/jobs"):
+        job = wait_for_job(ml_client, response.json()["job_id"])
+        assert job["status"] == "failed"
+        error = job["error"]
+    else:
+        assert response.status_code == 422
+        error = response.json()
+    assert error["code"] == "CHECKPOINT_INCOMPATIBLE"
+    assert "facebook/musicgen-melody" in error["detail"]
+    assert "retrained" in error["detail"]
+
+
+def test_fallback_warning_is_recorded_in_result(ml_client, monkeypatch, tmp_path):
+    checkpoint = tmp_path / "best_model_nds.pt"
+    checkpoint.touch()
+    monkeypatch.setattr(api_ml, "get_checkpoint_path", lambda soundfont: checkpoint)
+    inference = FakeInference()
+    inference.checkpoint_warning = "Incompatible checkpoint. Fine-tuned checkpoint was not used."
+    monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: inference)
+    response = ml_client.post("/api/remaster_ml", data={"soundfont": "nds"})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["metadata"]["checkpoint_loaded"] is False
+    assert result["metadata"]["fallback_to_base"] is True
+    assert result["metadata"]["checkpoint_warning"] == inference.checkpoint_warning
+    assert any(log["level"] == "warn" and log["message"] == inference.checkpoint_warning for log in result["logs"])
 
 
 def test_ml_health_accepts_soundfont(ml_client, monkeypatch):
@@ -217,7 +248,7 @@ def test_ml_available_styles_excludes_removed_soundfont(monkeypatch):
 
 def test_failed_job_retains_error_and_cleans_workspace(ml_client, monkeypatch, tmp_path):
     class FailingInference(FakeInference):
-        def generate_from_audio(self, prompt_path, output_path, descriptions, duration, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
             raise RuntimeError("mock generation failed")
 
     monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: FailingInference())
@@ -236,14 +267,14 @@ def test_jobs_serialize_model_generation(ml_client, monkeypatch, minimal_midi_pa
     calls = []
 
     class BlockingInference(FakeInference):
-        def generate_from_audio(self, prompt_path, output_path, descriptions, duration, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
             calls.append(prompt_path.stem.rsplit("_", 1)[-1])
             if prompt_path.stem.endswith("_first"):
                 first_entered.set()
                 assert release_first.wait(5)
             else:
                 second_entered.set()
-            return super().generate_from_audio(prompt_path, output_path, descriptions, duration, on_decoded)
+            return super().generate_from_audio(prompt_path, output_path, on_decoded)
 
     monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: BlockingInference())
     first = ml_client.post("/api/remaster_ml/jobs", files={"file": ("first.mid", minimal_midi_path.read_bytes(), "audio/midi")}).json()["job_id"]
@@ -292,10 +323,10 @@ def test_remapped_mp3_is_musicgen_conditioning(ml_client, monkeypatch, endpoint)
     class VerifyInference(FakeInference):
         model_name = "facebook/musicgen-melody"
 
-        def generate_from_audio(self, prompt_path, output_path, descriptions, duration, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
             calls.append(("generate", prompt_path.name))
             assert prompt_path.read_bytes() == b"remapped mp3"
-            return super().generate_from_audio(prompt_path, output_path, descriptions, duration, on_decoded)
+            return super().generate_from_audio(prompt_path, output_path, on_decoded)
 
     monkeypatch.setattr(api_ml, "remap_midi", remap)
     original_soundfont = api_ml.get_soundfont_path
@@ -382,20 +413,6 @@ def test_unavailable_ml_preserves_error_code(ml_client, monkeypatch):
         assert response.json()["code"] == "ML_UNAVAILABLE"
 
 
-def test_job_timeout_preserves_error_code(ml_client, monkeypatch):
-    class SlowInference(FakeInference):
-        def generate_from_audio(self, prompt_path, output_path, descriptions, duration, on_decoded=None):
-            time.sleep(0.05)
-            return super().generate_from_audio(prompt_path, output_path, descriptions, duration, on_decoded)
-
-    monkeypatch.setattr(api_ml, "_GENERATION_TIMEOUT_SECONDS", 0.001)
-    monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: SlowInference())
-    response = ml_client.post("/api/remaster_ml/jobs")
-    job = wait_for_job(ml_client, response.json()["job_id"])
-    assert job["status"] == "failed"
-    assert job["error"]["code"] == "ML_GENERATION_TIMEOUT"
-
-
 def test_repeated_jobs_reuse_engine_and_isolate_checkpoints(ml_client, monkeypatch, tmp_path):
     checkpoint_dir = tmp_path / "checkpoints"
     checkpoint_dir.mkdir()
@@ -434,12 +451,12 @@ def test_failed_generation_releases_lock_and_cuda_cache(ml_client, monkeypatch, 
         device = "cuda:0"
         calls = 0
 
-        def generate_from_audio(self, prompt_path, output_path, descriptions, duration, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
             self.calls += 1
             if self.calls == 1:
                 output_path.write_bytes(b"partial")
                 raise RuntimeError("CUDA out of memory")
-            return super().generate_from_audio(prompt_path, output_path, descriptions, duration, on_decoded)
+            return super().generate_from_audio(prompt_path, output_path, on_decoded)
 
     inference = FailsOnce()
     monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: inference)
@@ -475,6 +492,36 @@ def test_model_loading_does_not_block_job_polling(ml_client, monkeypatch):
     assert wait_for_job(ml_client, job_id)["status"] == "complete"
 
 
+def test_cleanup_preserves_active_long_running_job(ml_client, monkeypatch, tmp_path):
+    entered = threading.Event()
+    release = threading.Event()
+
+    class BlockingInference(FakeInference):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
+            entered.set()
+            assert release.wait(5)
+            return super().generate_from_audio(prompt_path, output_path, on_decoded)
+
+    monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: BlockingInference())
+    job_id = ml_client.post("/api/remaster_ml/jobs").json()["job_id"]
+    try:
+        assert entered.wait(5)
+        workspace = next(tmp_path.iterdir())
+        old_time = time.time() - 7200
+        os.utime(workspace, (old_time, old_time))
+        stale = tmp_path / "old_workspace"
+        stale.mkdir()
+        os.utime(stale, (old_time, old_time))
+        with pytest.raises(asyncio.TimeoutError):
+            asyncio.run(asyncio.wait_for(api.cleanup_old_files(), timeout=0.1))
+        assert workspace.is_dir()
+        assert not stale.exists()
+    finally:
+        release.set()
+    assert wait_for_job(ml_client, job_id)["status"] == "complete"
+    assert workspace not in api._active_ml_workspaces
+
+
 def test_cuda_memory_samples_are_in_result_metadata(ml_client, monkeypatch):
     class GpuInference(FakeInference):
         device = "cuda:0"
@@ -505,12 +552,12 @@ def test_expensive_worker_stages_do_not_block_polling(ml_client, monkeypatch, tm
             assert release.wait(5)
 
     class BlockingInference(FakeInference):
-        def generate_from_audio(self, prompt_path, output_path, descriptions, duration, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
             block("conditioning")
             if on_decoded:
                 on_decoded()
             block("generating")
-            return super().generate_from_audio(prompt_path, output_path, descriptions, duration)
+            return super().generate_from_audio(prompt_path, output_path)
 
     original_remap = api_ml.remap_midi
 

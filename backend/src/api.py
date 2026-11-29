@@ -123,6 +123,7 @@ app.add_middleware(
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
 TEMP_DIR = BACKEND_ROOT / "temp_uploads"
 TEMP_DIR.mkdir(exist_ok=True)
+_active_ml_workspaces: set[Path] = set()
 
 
 async def cleanup_old_files():
@@ -133,7 +134,7 @@ async def cleanup_old_files():
         total_size_mb = 0
         items_to_clean = []
         for item in TEMP_DIR.iterdir():
-            if item.is_dir():
+            if item.is_dir() and item not in _active_ml_workspaces:
                 try:
                     age = now - datetime.fromtimestamp(item.stat().st_mtime)
                     # Calculate size

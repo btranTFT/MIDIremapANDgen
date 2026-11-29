@@ -134,7 +134,7 @@ def test_missing_checkpoint_loads_base_model(checkpoint_repo, monkeypatch):
 
 def test_discovered_checkpoint_is_applied_to_mock_model(checkpoint_repo, monkeypatch):
     checkpoint = _checkpoint(checkpoint_repo, "checkpoints/best_model_nds.pt")
-    state_dict = {"weight": "mock tensor"}
+    state_dict = {"weight": SimpleNamespace(shape=(1536, 1536))}
     calls = []
 
     def load(path, map_location):
@@ -143,11 +143,11 @@ def test_discovered_checkpoint_is_applied_to_mock_model(checkpoint_repo, monkeyp
 
     def load_state_dict(weights, strict):
         assert weights is state_dict
-        assert strict is False
+        assert strict is True
         return SimpleNamespace(missing_keys=[], unexpected_keys=[])
 
     model = SimpleNamespace(
-        lm=SimpleNamespace(load_state_dict=load_state_dict),
+        lm=SimpleNamespace(state_dict=lambda: state_dict, load_state_dict=load_state_dict),
         set_generation_params=lambda **kwargs: None,
     )
     monkeypatch.setattr(ml_inference, "torch", SimpleNamespace(
@@ -166,6 +166,59 @@ def test_discovered_checkpoint_is_applied_to_mock_model(checkpoint_repo, monkeyp
     assert calls == [(checkpoint, "cpu")]
     assert engine.checkpoint_loaded is True
     assert engine.checkpoint_path == checkpoint
+
+
+@pytest.mark.parametrize("fallback", [None, False, True])
+def test_incompatible_checkpoint_never_loads_weights(checkpoint_repo, monkeypatch, capsys, fallback):
+    checkpoint = _checkpoint(checkpoint_repo, "checkpoints/best_model_nds.pt")
+    checkpoint_state = {"weight": SimpleNamespace(shape=(1024, 1024))}
+    model_state = {"weight": SimpleNamespace(shape=(1536, 1536))}
+    model = SimpleNamespace(
+        lm=SimpleNamespace(
+            state_dict=lambda: model_state,
+            load_state_dict=lambda *args, **kwargs: pytest.fail("Incompatible weights must never load"),
+        ),
+        set_generation_params=lambda **kwargs: None,
+    )
+    if fallback is None:
+        monkeypatch.delenv("MUSICGEN_ALLOW_BASE_FALLBACK", raising=False)
+    else:
+        monkeypatch.setenv("MUSICGEN_ALLOW_BASE_FALLBACK", str(fallback).lower())
+    monkeypatch.setattr(ml_inference, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: False),
+        load=lambda *args, **kwargs: {"model_state_dict": checkpoint_state},
+    ))
+    monkeypatch.setattr(ml_inference, "_AUDIOCRAFT_AVAILABLE", True)
+    monkeypatch.setattr(ml_inference, "MusicGen", SimpleNamespace(get_pretrained=lambda *args, **kwargs: model))
+    monkeypatch.setattr(ml_inference, "get_model_config", lambda conditioning: {
+        "model_name": "facebook/musicgen-melody", "device": "cpu",
+        "top_k": 250, "top_p": 0.0, "temperature": 1.0,
+    })
+    engine = ml_inference.MusicGenInference("nds")
+    if not fallback:
+        with pytest.raises(ml_inference.CheckpointIncompatibleError, match="different MusicGen architecture") as exc:
+            engine.load_model()
+        assert "1024" in str(exc.value) and "1536" in str(exc.value)
+        assert "facebook/musicgen-melody" in str(exc.value)
+        assert "retrained" in str(exc.value)
+        assert engine.model is None
+        assert engine.checkpoint_loaded is False
+    else:
+        engine.load_model()
+        assert engine.model is model
+        assert engine.checkpoint_path == checkpoint
+        assert engine.checkpoint_loaded is False
+        assert engine.fallback_to_base is True
+        assert "Fine-tuned checkpoint was not used" in engine.checkpoint_warning
+        assert "WARNING" in capsys.readouterr().out
+        monkeypatch.setenv("MUSICGEN_ALLOW_BASE_FALLBACK", "false")
+        with pytest.raises(ml_inference.CheckpointIncompatibleError):
+            engine.load_model()
+
+
+def test_missing_or_unexpected_keys_are_incompatible():
+    with pytest.raises(ml_inference.CheckpointIncompatibleError, match="missing keys: 1"):
+        ml_inference._validate_checkpoint({}, {"weight": SimpleNamespace(shape=(1,))}, "facebook/musicgen-melody")
 
 
 # ── Helper: minimal fake state dict ─────────────────────────────────────────

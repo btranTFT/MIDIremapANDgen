@@ -1,6 +1,7 @@
 """ML inference module for MusicGen-based audio generation."""
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -88,11 +89,19 @@ def get_ml_diagnostics(soundfont_id: str = "snes") -> dict:
     """Return user-facing ML capability diagnostics without loading a model."""
     checkpoint_path = get_checkpoint_path(soundfont_id)
     checkpoint_available = checkpoint_path is not None
+    matching_engines = [
+        engine for key, engine in tuple(_inference_instances.items())
+        if len(key) == 4 and key[2] == soundfont_id
+    ]
     checkpoint_loaded = any(
         getattr(engine, "checkpoint_loaded", False)
         and getattr(engine, "checkpoint_path", None) == checkpoint_path
-        for key, engine in tuple(_inference_instances.items())
-        if len(key) == 4 and key[2] == soundfont_id
+        for engine in matching_engines
+    )
+    fallback_to_base = not checkpoint_available or any(
+        getattr(engine, "fallback_to_base", False)
+        and getattr(engine, "checkpoint_path", None) == checkpoint_path
+        for engine in matching_engines
     )
     reasons: list[str] = []
     recommended_actions: list[str] = []
@@ -123,7 +132,7 @@ def get_ml_diagnostics(soundfont_id: str = "snes") -> dict:
         "checkpoint_available": checkpoint_available,
         "checkpoint_path": str(checkpoint_path) if checkpoint_path else None,
         "checkpoint_loaded": checkpoint_loaded,
-        "fallback_to_base": not checkpoint_available,
+        "fallback_to_base": fallback_to_base,
         "ml_available": torch is not None and _AUDIOCRAFT_AVAILABLE,
         "ml_reason": reason,
         "recommended_action": recommended_action,
@@ -163,7 +172,6 @@ def get_model_config(conditioning_type: str = "audio") -> dict:
         raise ValueError("MUSICGEN_MELODY_MODEL_NAME must identify an audio-conditioned melody model.")
     return {
         "model_name": model_name,
-        "duration": float(os.getenv("MUSICGEN_DURATION", "15.0")),
         "device": os.getenv(
             "MUSICGEN_DEVICE",
             "cuda" if torch is not None and torch.cuda.is_available() else "cpu",
@@ -201,6 +209,43 @@ def release_cuda_cache(device: str) -> None:
         pass
 
 
+class CheckpointIncompatibleError(RuntimeError):
+    """A checkpoint cannot be applied to the selected Melody architecture."""
+
+
+@dataclass(frozen=True)
+class AudioGenerationResult:
+    path: Path
+    conditioning_duration_seconds: float
+    generated_duration_seconds: float
+    generation_strategy: str
+    extend_stride: float
+
+
+def _validate_checkpoint(state_dict, model_state, model_name: str) -> None:
+    invalid = not isinstance(state_dict, dict)
+    if invalid:
+        state_dict = {}
+    missing = model_state.keys() - state_dict.keys()
+    unexpected = state_dict.keys() - model_state.keys()
+    mismatches = []
+    for key in model_state.keys() & state_dict.keys():
+        expected = getattr(model_state[key], "shape", None)
+        actual = getattr(state_dict[key], "shape", None)
+        if expected is None or actual is None or tuple(actual) != tuple(expected):
+            mismatches.append(f"{key}: checkpoint {actual}, model {expected}")
+    if invalid or missing or unexpected or mismatches or not state_dict:
+        detail = "; ".join(sorted(mismatches)[:3])
+        raise CheckpointIncompatibleError(
+            "The checkpoint was trained for a different MusicGen architecture. "
+            f"The current runtime model is {model_name} (MusicGen Melody; default facebook/musicgen-melody). "
+            "The checkpoint must be retrained from the same Melody architecture. "
+            f"Invalid or empty state dictionary: {invalid or not state_dict}; "
+            f"missing keys: {len(missing)}; unexpected keys: {len(unexpected)}; "
+            f"shape mismatches: {len(mismatches)}" + (f" ({detail})." if detail else ".")
+        )
+
+
 class MusicGenInference:
     """Wrapper for MusicGen model loading and inference."""
     
@@ -216,6 +261,8 @@ class MusicGenInference:
         self.model = None
         self.checkpoint_loaded = False
         self.checkpoint_path: Optional[Path] = None
+        self.fallback_to_base = False
+        self.checkpoint_warning: Optional[str] = None
         self.config = get_model_config(conditioning_type)
         self.model_name = self.config["model_name"]
         self.device = self.config["device"]
@@ -223,8 +270,11 @@ class MusicGenInference:
     def load_model(self):
         """Load the base MusicGen model and apply fine-tuned checkpoint for the soundfont."""
         if self.model is not None:
+            if self.checkpoint_warning and os.getenv("MUSICGEN_ALLOW_BASE_FALLBACK", "false").strip().lower() != "true":
+                raise CheckpointIncompatibleError(self.checkpoint_warning)
             return  # Already loaded
-        
+
+        self.checkpoint_warning = None
         if torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
@@ -250,30 +300,33 @@ class MusicGenInference:
                 state_dict = raw
                 print("[ML] Checkpoint format: raw state dict")
 
-            if hasattr(model, "lm") and hasattr(model.lm, "load_state_dict"):
-                result = model.lm.load_state_dict(state_dict, strict=False)
-                if result.missing_keys:
-                    print(f"[ML] WARNING: {len(result.missing_keys)} missing keys in checkpoint "
-                          f"(first 5: {result.missing_keys[:5]})")
-                if result.unexpected_keys:
-                    print(f"[ML] WARNING: {len(result.unexpected_keys)} unexpected keys in checkpoint "
-                          f"(first 5: {result.unexpected_keys[:5]})")
-                loaded = len(state_dict) - len(result.missing_keys)
+            try:
+                _validate_checkpoint(state_dict, model.lm.state_dict(), self.model_name)
+            except CheckpointIncompatibleError as exc:
+                allow_fallback = os.getenv("MUSICGEN_ALLOW_BASE_FALLBACK", "false").strip().lower()
+                if allow_fallback not in {"true", "false"}:
+                    raise ValueError("MUSICGEN_ALLOW_BASE_FALLBACK must be true or false.") from exc
+                if allow_fallback != "true":
+                    raise
+                self.checkpoint_warning = f"{exc} Fine-tuned checkpoint was not used; using the base MusicGen Melody model."
+                print(f"[ML] WARNING: {self.checkpoint_warning}")
+            else:
+                model.lm.load_state_dict(state_dict, strict=True)
                 checkpoint_loaded = True
-                print(f"[ML] Checkpoint loaded: {loaded}/{len(state_dict)} keys matched "
+                print(f"[ML] Checkpoint loaded: {len(state_dict)}/{len(state_dict)} keys matched "
                       f"for {self.soundfont_id.upper()} language model")
         else:
             print(f"[ML] No checkpoint for {self.soundfont_id.upper()}; using base MusicGen")
         
         model.set_generation_params(
-            duration=self.config["duration"],
             top_k=self.config["top_k"],
             top_p=self.config["top_p"],
             temperature=self.config["temperature"],
         )
         self.model = model
         self.checkpoint_loaded = checkpoint_loaded
-        self.checkpoint_path = checkpoint_path if checkpoint_loaded else None
+        self.checkpoint_path = checkpoint_path
+        self.fallback_to_base = not checkpoint_loaded
         
         print(f"[ML] Model ready for inference ({self.soundfont_id.upper()})")
     
@@ -281,20 +334,17 @@ class MusicGenInference:
         self,
         audio_prompt_path: Path,
         output_path: Path,
-        descriptions: Optional[list[str]] = None,
-        generation_duration_s: Optional[float] = None,
         on_decoded: Optional[Callable[[], None]] = None,
-    ) -> Path:
+    ) -> AudioGenerationResult:
         """
         Generate audio conditioned on an audio prompt (melody).
         
         Args:
             audio_prompt_path: Path to the remapped MP3 used as melody/prompt
             output_path: Path where generated audio will be saved
-            descriptions: Optional text descriptions (list of strings)
         
         Returns:
-            Path to generated audio file
+            Generated audio path and duration information.
         """
         if self.model is None:
             self.load_model()
@@ -312,6 +362,7 @@ class MusicGenInference:
             raise ConditioningDecodeError(f"Cannot read decoded remapped MP3 audio: {exc}") from exc
         if not len(audio_np) or sr <= 0:
             raise ConditioningDecodeError("Cannot decode remapped MP3: decoded audio is empty.")
+        duration_s = len(audio_np) / sr
         if on_decoded:
             on_decoded()
         # soundfile returns [samples, channels] -- transpose to [channels, samples]
@@ -335,24 +386,22 @@ class MusicGenInference:
         # Move to device and add batch dimension if needed
         melody = melody.unsqueeze(0).to(self.device)
         
-        # Generate with melody conditioning
-        if descriptions is None or not descriptions or descriptions[0] == "":
-            descriptions = [f"{self.soundfont_id} style video game music"]
-        
-        duration_s = float(generation_duration_s) if generation_duration_s and generation_duration_s > 0 else float(self.config["duration"])
+        max_duration = float(self.model.max_duration)
+        extend_stride = min(18.0, max_duration * 0.9)
+        strategy = "extended" if duration_s > max_duration else "standard"
         self.model.set_generation_params(
             duration=duration_s,
+            extend_stride=extend_stride,
             top_k=self.config["top_k"],
             top_p=self.config["top_p"],
             temperature=self.config["temperature"],
         )
 
-        print(f"[ML] Description: {descriptions[0]}")
         print(f"[ML] Target duration: {duration_s:.2f}s")
         
         with torch.inference_mode():
             generated = self.model.generate_with_chroma(
-                descriptions=descriptions,
+                descriptions=[None],
                 melody_wavs=melody,
                 melody_sample_rate=model_sr,
                 progress=True,
@@ -371,6 +420,8 @@ class MusicGenInference:
                 audio_tensor = audio_tensor[..., :target_samples]
             else:
                 pad = target_samples - current_samples
+                if pad > max(1, int(model_sr * 0.1)):
+                    raise RuntimeError("MusicGen returned audio substantially shorter than the conditioning audio.")
                 audio_tensor = torch.nn.functional.pad(audio_tensor, (0, pad))
 
         # soundfile expects [samples, channels]
@@ -378,7 +429,13 @@ class MusicGenInference:
         sf.write(str(output_path), audio_out, model_sr)
         
         print(f"[ML] Generated audio saved to {output_path.name}")
-        return output_path
+        return AudioGenerationResult(
+            path=output_path,
+            conditioning_duration_seconds=duration_s,
+            generated_duration_seconds=len(audio_out) / model_sr,
+            generation_strategy=strategy,
+            extend_stride=extend_stride,
+        )
 
 # Global instances keyed by model and conditioning type. Instances with
 # soundfont-specific checkpoints also include the soundfont ID and path so fine-tuned

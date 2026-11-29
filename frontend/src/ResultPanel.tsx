@@ -18,6 +18,11 @@ export interface ProvenanceMetadata {
   fallback_to_base?: boolean;
   model_name?: string;
   checkpoint_loaded?: boolean;
+  checkpoint_warning?: string | null;
+  conditioning_duration_seconds?: number;
+  generated_duration_seconds?: number;
+  generation_strategy?: string;
+  extend_stride?: number;
   edit_version?: number;
 }
 
@@ -33,7 +38,7 @@ export interface RemasterResult {
   conditioning_audio_url?: string;
   method?: string;
   prompt_mode?: 'audio';
-  duration_seconds?: 15 | 30;
+  conditioning_duration_seconds?: number;
   metadata_url?: string;
   metadata?: ProvenanceMetadata;
   visualization?: VisualizationPayload | null;
@@ -300,6 +305,20 @@ export function ResultPanel({
               <p>
                 Method: <strong>{result.method.toUpperCase()}</strong>
               </p>
+            )}
+            {isMlResult && (
+              <>
+                <p><strong>Full-length generation</strong> with MusicGen Melody</p>
+                {result.metadata?.conditioning_duration_seconds != null && (
+                  <p>Conditioning length: <strong>{result.metadata.conditioning_duration_seconds.toFixed(2)} seconds</strong></p>
+                )}
+                {result.metadata?.checkpoint_loaded != null && (
+                  <p>Model weights: <strong>{result.metadata.checkpoint_loaded ? 'Fine-tuned checkpoint' : 'Base model'}</strong></p>
+                )}
+                {result.metadata?.checkpoint_warning && (
+                  <p className="warning" role="status">{result.metadata.checkpoint_warning}</p>
+                )}
+              </>
             )}
             <p>Selected soundfont for the next operation: <strong>{selectedSoundfont.toUpperCase()}</strong></p>
             <p>Soundfont used by this result: <strong>{resultSoundfont?.toUpperCase() ?? 'Unknown'}</strong></p>
