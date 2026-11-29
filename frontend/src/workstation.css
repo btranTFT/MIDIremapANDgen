@@ -124,7 +124,6 @@ h3 { font-size: 12px; font-weight: 700; }
 .file-picker__name { display: none; }
 .upload-group--action .primary { min-width: 100px; }
 .advanced-checkbox { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; }
-.upload-group--description input { width: 100%; }
 .ml-diagnostic { color: var(--warning); font-size: 11px; grid-column: 1 / -1; }
 .ml-diagnostic--ready { color: var(--success); }
 .ml-diagnostic p { display: inline; margin-left: 8px; }

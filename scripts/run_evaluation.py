@@ -53,8 +53,9 @@ from src.instrument_mapper import remap_midi
 from src.evaluation.melody_similarity import melody_contour_similarity
 from src.evaluation.pics import pics
 from src.evaluation.onset_alignment import onset_alignment_fmeasure
+from src.soundfonts import list_soundfonts
 
-VALID_STYLES = ["snes", "gba", "nds", "ps2", "wii"]
+VALID_STYLES = [soundfont["id"] for soundfont in list_soundfonts()]
 
 
 def _run_baseline_remap(midi_path: Path, style: str, out_dir: Path) -> Path | None:
@@ -193,7 +194,7 @@ def main():
         nargs="+",
         choices=VALID_STYLES,
         default=VALID_STYLES,
-        help="Console styles to evaluate (default: all five).",
+        help="Console styles to evaluate (default: all supported styles).",
     )
     parser.add_argument(
         "--output",

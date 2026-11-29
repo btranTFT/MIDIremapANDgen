@@ -51,7 +51,7 @@ export interface MlJobSubmission {
 export interface MlJobStatus {
   job_id: string;
   status: 'queued' | 'running' | 'complete' | 'failed';
-  stage: 'validating' | 'loading_model' | 'rendering_prompt' | 'generating' | 'encoding' | 'complete';
+  stage: 'validating' | 'remapping' | 'loading_model' | 'rendering_prompt' | 'conditioning' | 'generating' | 'encoding' | 'complete';
   progress: number;
   message: string;
   error: { detail?: string; code?: string; debug?: string; headline?: string; next_step?: string } | string | null;

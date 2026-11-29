@@ -61,6 +61,27 @@ def convert_to_mp3(wav_path: Path, mp3_path: Path):
         raise RuntimeError("LAME MP3 encode timed out (90 s).")
 
 
+class ConditioningDecodeError(RuntimeError):
+    """The conditioning MP3 could not be decoded."""
+
+
+def decode_mp3_to_wav(mp3_path: Path, wav_path: Path) -> Path:
+    try:
+        subprocess.run(
+            ["lame", "--decode", str(mp3_path), str(wav_path)],
+            check=True, capture_output=True, text=True, timeout=90,
+        )
+    except FileNotFoundError as exc:
+        raise ConditioningDecodeError("Cannot decode remapped MP3: LAME is not installed.") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ConditioningDecodeError("Decoding remapped MP3 timed out.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ConditioningDecodeError(f"Cannot decode remapped MP3: {exc.stderr.strip() or 'LAME failed.'}") from exc
+    if not wav_path.is_file() or wav_path.stat().st_size == 0:
+        raise ConditioningDecodeError("Cannot decode remapped MP3: LAME produced no WAV audio.")
+    return wav_path
+
+
 def render_midi_to_audio(
     midi_path: Path,
     soundfont_path: Path,

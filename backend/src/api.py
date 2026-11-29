@@ -37,6 +37,7 @@ from src.schema import (
     is_safe_request_id,
     MAX_UPLOAD_BYTES,
     safe_midi_input_basename,
+    validate_soundfont_id,
 )
 from src.log_events import log_event
 from src.soundfonts import VALID_IDS, get_soundfont_path, list_soundfonts as list_soundfonts_options
@@ -92,6 +93,8 @@ except ImportError as e:
         "audiocraft_error": None,
         "checkpoint_available": False,
         "checkpoint_path": None,
+        "checkpoint_loaded": False,
+        "fallback_to_base": True,
         "ml_available": False,
         "ml_reason": "ML router unavailable. Install backend/requirements-ml.txt and AudioCraft.",
         "recommended_action": "Install the ML dependencies and AudioCraft, then restart the backend.",
@@ -176,14 +179,12 @@ def create_workspace() -> Path:
 
 def _normalize_soundfont_id(value: str | None, default: str = "snes") -> str:
     soundfont = (value or "").strip().lower()
-    return soundfont if soundfont in VALID_IDS else default
+    return validate_soundfont_id(soundfont or default)
 
 
 def _normalize_source_style(value: str | None) -> str | None:
     source_style = (value or "").strip().lower() or None
-    if source_style not in VALID_IDS:
-        return None
-    return source_style
+    return validate_soundfont_id(source_style) if source_style else None
 
 
 async def _parse_uploaded_midi(file: UploadFile, workspace: Path) -> tuple[str, Path, mido.MidiFile]:
@@ -249,6 +250,7 @@ def _get_workspace_input_path(workspace: Path) -> Path:
         if candidate.exists():
             return candidate
 
+    # Keep filtering historical remaps so they cannot be mistaken for original uploads.
     candidates = sorted(
         p for p in workspace.glob("*.mid*")
         if not p.name.upper().startswith(("SNESREMAP_", "GBAREMAP_", "NDSREMAP_", "PS2REMAP_", "WIIREMAP_", "ML_"))

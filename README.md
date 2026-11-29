@@ -2,7 +2,7 @@
 
 **Repo:** [https://github.com/btranTFT/MIDIremapANDgen](https://github.com/btranTFT/MIDIremapANDgen)
 
-Transform MIDI files into console-style audio using soundfont synthesis (Baseline) or AI generation (ML mode). Supports SNES, GBA, NDS, PS2, and Wii soundfonts.
+Transform MIDI files into console-style audio using soundfont synthesis (Baseline) or AI generation (ML mode). Supports SNES, GBA, NDS, and Wii soundfonts.
 
 ## Prerequisites
 
@@ -93,7 +93,7 @@ MIDIremapANDgen/
 │   │   ├── instrument_classifier.py
 │   │   ├── instrument_mapper.py
 │   │   ├── feature_extractor.py
-│   │   ├── soundfonts/      # Per–soundfont .sf2 paths (snes, gba, nds, ps2, wii)
+│   │   ├── soundfonts/      # Per–soundfont .sf2 paths (snes, gba, nds, wii)
 │   │   └── evaluation/      # Quantitative evaluation metrics
 │   │       ├── melody_similarity.py  # Pearson correlation of pitch contours
 │   │       ├── pics.py               # Pitch-Interval Contour Similarity (MIREX)
@@ -105,7 +105,7 @@ MIDIremapANDgen/
 │   │   ├── test_fad.py      # FAD metric tests (no torch required)
 │   │   ├── test_ml_checkpoint.py  # Checkpoint loading tests
 │   │   └── conftest.py      # Shared fixtures (minimal MIDI)
-│   ├── data/soundfonts/     # .sf2 files (snes, gba, nds, ps2, wii)
+│   ├── data/soundfonts/     # Runtime .sf2 files (snes, gba, nds, wii)
 │   ├── requirements.txt    # Core Python deps for the baseline API
 │   └── requirements-ml.txt # Optional Torch/torchaudio ML dependencies
 ├── frontend/                # React + Vite UI
@@ -128,7 +128,7 @@ MIDIremapANDgen/
 │   └── eval_corpus/         # Open-licensed MIDI files for evaluation
 ├── MLtraining/              # Local MusicGen fine-tuning scripts + checkpoints
 │   ├── musicgen_training_local.py      # SNES
-│   ├── musicgen_training_*_local.py    # GBA, NDS, PS2, Wii
+│   ├── musicgen_training_*_local.py    # GBA, NDS, Wii; PS2 archived research
 │   ├── requirements_local.txt
 │   └── README.md            # Checkpoint naming, status, training notes
 ├── MLcolabtraining/         # Colab-oriented training scripts (same per–soundfont)
@@ -143,7 +143,7 @@ MIDIremapANDgen/
 ## Modes
 
 - **Baseline**: MIDI → analysis & remap → FluidSynth → WAV → LAME → MP3. No ML; only backend `requirements.txt` and FluidSynth/LAME needed.
-- **ML**: MusicGen can generate from a text description alone, or optionally use the uploaded MIDI rendered as an audio melody prompt. Output duration is restricted to 15 or 30 seconds. Fine-tuned soundfont checkpoints are optional; without one, the base MusicGen model is used.
+- **ML**: The baseline mapper remaps the uploaded MIDI, renders it with the selected SoundFont, and encodes an MP3. MusicGen Melody decodes that MP3 for conditioning and generates a final MP3. Output duration is 15 or 30 seconds; checkpoints are optional.
 
 ---
 
@@ -206,11 +206,13 @@ To use the **ML** mode in the app:
    backend dependency.
 3. Run the backend with that Python:  
    `py -3.11 -m uvicorn src.api:app --host 0.0.0.0 --port 8001`
-4. Fine-tuned checkpoints such as `best_model_snes.pt` may be placed in `MLtraining/` as described in [MLtraining/README.md](MLtraining/README.md). They are optional; the base model supports text generation without a checkpoint.
+4. Fine-tuned checkpoints such as `best_model_snes.pt` may be placed in `MLtraining/` as described in [MLtraining/README.md](MLtraining/README.md). They are optional; the base melody model works without a checkpoint.
 
-In the frontend, select **ML (MusicGen)**, choose **Text prompt** or **MIDI audio prompt**, enter a description, and select a 15- or 30-second output. Text prompt mode does not require a MIDI file. MIDI audio prompt mode preserves the previous behavior by rendering the uploaded MIDI and passing it to MusicGen as melody conditioning.
+In the frontend, select **ML (MusicGen)**, upload a MIDI file, select a soundfont and a 15- or 30-second output. The remapped MIDI and conditioning MP3 can be downloaded from the result. LAME is required for MP3 encoding and decoding.
 
 Training (local or Colab) is documented in `MLtraining/` and uses the scripts in `MLtraining/` and `MLcolabtraining/`.
+PS2 training scripts and existing assets remain as historical research material;
+PS2 is not a supported runtime soundfont or ML checkpoint style.
 
 ---
 
@@ -256,8 +258,6 @@ CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
 
 # ML Configuration (optional, only needed for ML mode)
 # MUSICGEN_CHECKPOINT_PATH=path/to/checkpoint/{soundfont}.pt
-# MUSICGEN_MODEL_NAME=                 # legacy override for either prompt type
-# MUSICGEN_TEXT_MODEL_NAME=facebook/musicgen-small
 # MUSICGEN_MELODY_MODEL_NAME=facebook/musicgen-melody
 # MUSICGEN_DURATION=15.0
 # MUSICGEN_DEVICE=cuda
@@ -299,7 +299,7 @@ Environment variables:
 
 - **`BUILD_MODE`**: Set to `"commercial"` to disable GPL soundfonts
 
-- **ML config** (optional): `MUSICGEN_CHECKPOINT_PATH`, legacy `MUSICGEN_MODEL_NAME`, `MUSICGEN_TEXT_MODEL_NAME`, `MUSICGEN_MELODY_MODEL_NAME`, `MUSICGEN_DURATION`, `MUSICGEN_DEVICE`, `MUSICGEN_TOP_K`, `MUSICGEN_TOP_P`, `MUSICGEN_TEMPERATURE`. Text prompts use the smaller text model by default; audio-conditioned prompts use the melody model. `MUSICGEN_MODEL_NAME` overrides both when set.
+- **ML config** (optional): `MUSICGEN_CHECKPOINT_PATH`, `MUSICGEN_MELODY_MODEL_NAME`, `MUSICGEN_DURATION`, `MUSICGEN_DEVICE`, `MUSICGEN_TOP_K`, `MUSICGEN_TOP_P`, `MUSICGEN_TEMPERATURE`. The melody model is used for MIDI-conditioned generation.
 
 **Example `backend/.env`:**
 ```bash
@@ -310,7 +310,6 @@ CORS_ORIGINS=https://your-app.example.com
 MUSICGEN_DEVICE=cuda
 MUSICGEN_DURATION=15.0
 # Optional model selection:
-# MUSICGEN_TEXT_MODEL_NAME=facebook/musicgen-small
 # MUSICGEN_MELODY_MODEL_NAME=facebook/musicgen-melody
 ```
 

@@ -3,6 +3,8 @@
 import os
 from pathlib import Path
 
+from src.soundfonts import normalize_soundfont_id
+
 COMMERCIAL_BUILD = os.getenv("BUILD_MODE") == "commercial"
 
 # Approved soundfonts (simple allowlist)
@@ -10,7 +12,6 @@ ALLOWED_SOUNDFONTS = {
     "snes.sf2": "MIT",
     "gba.sf2": "MIT",
     "nds.sf2": "MIT",
-    "ps2.sf2": "MIT",
     "wii.sf2": "MIT",
 }
 
@@ -19,7 +20,6 @@ SOUNDFONT_OPTIONS = {
     "snes": "snes.sf2",
     "gba": "gba.sf2",
     "nds": "nds.sf2",
-    "ps2": "ps2.sf2",
     "wii": "wii.sf2",
 }
 
@@ -104,32 +104,6 @@ NDS_BASSES = [
 ]
 NDS_PERCUSSION = 47  # Timpani
 
-# ── PS2 (128 bank-0 melodic presets — full GM set) ─────────────────────────
-PS2_LEADS = [
-    0, 1, 2, 3, 4, 5, 6, 7,           # Piano family
-    24, 25, 26, 27, 28, 29, 30, 31,    # Guitar family
-    40, 41,                             # Violin, Viola
-    56, 57, 58, 59, 60, 61, 62, 63,    # Brass (Trumpet → Popstar Brass)
-    64, 65, 66, 67, 68, 69, 71,        # Reed (all 4 Sax, Oboe, Eng Horn, Clarinet)
-    72, 73, 74, 75, 76, 77, 78, 79,    # Pipe (Piccolo → Clay Flute)
-    80, 81, 82, 83, 84, 85, 86, 87,    # Synth Lead (Square → Bass+Lead)
-    104, 105, 106, 107, 108, 109, 110, 111,  # Ethnic (Sitar → Shenai)
-]
-PS2_PADS = [
-    8, 9, 10, 11, 12, 13, 14, 15,     # Chromatic Perc (Celesta → Hurdy Gurdy)
-    16, 17, 18, 19, 20, 21, 22, 23,    # Organ family (all 8)
-    42, 44, 45, 46,                    # Cello, Tremolo, Pizzicato, Harp
-    48, 49, 50, 51,                    # String Ensemble, Synth Strings
-    52, 53, 54, 55,                    # Choir, Voice, Hits
-    88, 89, 90, 91, 92, 93, 94, 95,    # Synth Pad (Fantasia → Sweep)
-    96, 97, 98, 99, 100, 101, 102, 103,  # Synth FX (Ice Rain → Sci-Fi)
-]
-PS2_BASSES = [
-    32, 33, 34, 35, 36, 37, 38, 39,   # Bass family (Jazz → Funky 80s)
-    43, 58, 70,                         # Contrabass, Tuba, Bassoon
-]
-PS2_PERCUSSION = 47  # Kettledrums
-
 # ── Wii (117 bank-0 melodic presets — near-full GM set) ────────────────────
 WII_LEADS = [
     0, 1, 2, 3, 4, 5, 6, 7,           # Piano family
@@ -160,21 +134,18 @@ SOUNDFONT_INSTRUMENT_SETS = {
     "snes": {"leads": SNES_LEADS, "pads": SNES_PADS, "basses": SNES_BASSES, "percussion": SNES_PERCUSSION},
     "gba": {"leads": GBA_LEADS, "pads": GBA_PADS, "basses": GBA_BASSES, "percussion": GBA_PERCUSSION},
     "nds": {"leads": NDS_LEADS, "pads": NDS_PADS, "basses": NDS_BASSES, "percussion": NDS_PERCUSSION},
-    "ps2": {"leads": PS2_LEADS, "pads": PS2_PADS, "basses": PS2_BASSES, "percussion": PS2_PERCUSSION},
     "wii": {"leads": WII_LEADS, "pads": WII_PADS, "basses": WII_BASSES, "percussion": WII_PERCUSSION},
 }
 
 SNES_ALL_INSTRUMENTS = sorted(set(SNES_LEADS + SNES_PADS + SNES_BASSES + [SNES_PERCUSSION, 128]))
 GBA_ALL_INSTRUMENTS = sorted(set(GBA_LEADS + GBA_PADS + GBA_BASSES + [GBA_PERCUSSION, 128]))
 NDS_ALL_INSTRUMENTS = sorted(set(NDS_LEADS + NDS_PADS + NDS_BASSES + [NDS_PERCUSSION, 128]))
-PS2_ALL_INSTRUMENTS = sorted(set(PS2_LEADS + PS2_PADS + PS2_BASSES + [PS2_PERCUSSION, 128]))
 WII_ALL_INSTRUMENTS = sorted(set(WII_LEADS + WII_PADS + WII_BASSES + [WII_PERCUSSION, 128]))
 
 SOUNDFONT_ALL_INSTRUMENTS = {
     "snes": SNES_ALL_INSTRUMENTS,
     "gba": GBA_ALL_INSTRUMENTS,
     "nds": NDS_ALL_INSTRUMENTS,
-    "ps2": PS2_ALL_INSTRUMENTS,
     "wii": WII_ALL_INSTRUMENTS,
 }
 
@@ -238,13 +209,13 @@ def get_program_name(program: int) -> str:
 
 
 def get_instrument_set(soundfont_id: str) -> dict:
-    soundfont_id = (soundfont_id or "snes").strip().lower()
-    return SOUNDFONT_INSTRUMENT_SETS.get(soundfont_id, SOUNDFONT_INSTRUMENT_SETS["snes"])
+    soundfont_id = normalize_soundfont_id(soundfont_id or "snes")
+    return SOUNDFONT_INSTRUMENT_SETS[soundfont_id]
 
 
 def get_all_instruments(soundfont_id: str) -> list[int]:
-    soundfont_id = (soundfont_id or "snes").strip().lower()
-    return SOUNDFONT_ALL_INSTRUMENTS.get(soundfont_id, SOUNDFONT_ALL_INSTRUMENTS["snes"])
+    soundfont_id = normalize_soundfont_id(soundfont_id or "snes")
+    return SOUNDFONT_ALL_INSTRUMENTS[soundfont_id]
 
 
 def is_program_in_soundfont(program: int, soundfont_id: str) -> bool:
@@ -263,6 +234,5 @@ def validate_soundfont(sf_path: Path) -> bool:
 
 
 def get_soundfont_path(choice: str = "snes") -> Path:
-    filename = SOUNDFONT_OPTIONS.get(choice, SOUNDFONT_OPTIONS["snes"])
+    filename = SOUNDFONT_OPTIONS[normalize_soundfont_id(choice)]
     return Path("data/soundfonts") / filename
-

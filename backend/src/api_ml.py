@@ -6,12 +6,14 @@ import shutil
 import time
 import uuid
 from datetime import datetime
+from dataclasses import dataclass
 from pathlib import Path
 
 import mido
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
-from src.audio_renderer import get_tool_versions, render_midi_to_audio
+from src.audio_renderer import ConditioningDecodeError, get_tool_versions, render_midi_to_audio
+from src.instrument_mapper import get_channel_classifications, remap_midi
 from src.log_events import log_event
 from src.ml_inference import (
     check_ml_dependencies,
@@ -27,8 +29,9 @@ from src.schema import (
     is_allowed_extension,
     MAX_UPLOAD_BYTES,
     safe_midi_input_basename,
+    validate_soundfont_id,
 )
-from src.soundfonts import get_soundfont_path
+from src.soundfonts import get_soundfont_path, list_soundfonts
 
 router = APIRouter()
 _GENERATION_TIMEOUT_SECONDS = 1800.0
@@ -40,6 +43,45 @@ _job_tasks: set[asyncio.Task] = set()
 def _set_stage(job: dict | None, stage: str, progress: int, message: str):
     if job is not None:
         job.update(stage=stage, progress=progress, message=message)
+
+
+@dataclass
+class ConditioningArtifacts:
+    midi_path: Path
+    audio_path: Path
+    soundfont: str
+    classifications: dict
+    logs: list
+
+
+async def _prepare_conditioning(input_path: Path, soundfont: str, job: dict | None, timings: dict) -> ConditioningArtifacts:
+    logs = []
+    soundfont_path = get_soundfont_path(soundfont)
+    if not soundfont_path.is_file():
+        raise HTTPException(503, detail=error_body(f"Soundfont not found: {soundfont_path.name}", code="SOUNDFONT_NOT_FOUND"))
+    _set_stage(job, "remapping", 10, "Remapping MIDI to SoundFont")
+    started = time.perf_counter()
+    try:
+        midi = await asyncio.to_thread(mido.MidiFile, str(input_path))
+    except (OSError, EOFError, ValueError) as exc:
+        raise HTTPException(400, detail=error_body("Invalid MIDI file.", code="INVALID_MIDI", debug=str(exc))) from exc
+    classifications = await asyncio.to_thread(get_channel_classifications, midi, soundfont_id=soundfont)
+    remapped = await asyncio.to_thread(remap_midi, midi, soundfont_id=soundfont)
+    safe_stem = "".join(c for c in input_path.stem if c.isascii() and (c.isalnum() or c in "-_"))[:200] or "song"
+    midi_path = input_path.parent / f"{soundfont.upper()}remap_{safe_stem}.mid"
+    await asyncio.to_thread(remapped.save, str(midi_path))
+    timings["baseline_remapping"] = time.perf_counter() - started
+    logs.append(log_event("info", "remap", "MIDI remapped to SoundFont"))
+
+    _set_stage(job, "rendering_prompt", 20, "Rendering remapped MIDI to MP3")
+    started = time.perf_counter()
+    audio_path = await asyncio.to_thread(render_midi_to_audio, midi_path, soundfont_path, "mp3", False, 0.35)
+    if not audio_path.is_file():
+        raise RuntimeError("Baseline remapped MP3 was not created.")
+    timings["midi_prompt_rendering"] = time.perf_counter() - started
+    logs.append(log_event("info", "render", "Remapped MIDI rendered to WAV"))
+    logs.append(log_event("info", "encode", "Remapped MP3 created"))
+    return ConditioningArtifacts(midi_path, audio_path, soundfont, classifications, logs)
 
 
 def _safe_midi_duration_seconds(midi_path: Path, fallback_seconds: float = 8.0) -> float:
@@ -65,13 +107,13 @@ def get_ml_available_styles() -> list:
     deps = check_ml_dependencies()
     if not deps.get("audiocraft"):
         return []
-    return ["snes", "gba", "nds", "ps2", "wii"]
+    return [soundfont["id"] for soundfont in list_soundfonts()]
 
 
 @router.get("/ml/health")
-async def ml_health():
+async def ml_health(soundfont: str = "snes"):
     """Check ML dependencies and optional style checkpoints."""
-    diagnostics = get_ml_diagnostics()
+    diagnostics = get_ml_diagnostics(validate_soundfont_id(soundfont))
     status = "ready" if get_ml_availability() else "unavailable"
     return {"status": status, "details": diagnostics}
 
@@ -86,14 +128,17 @@ async def ml_available_soundfonts():
     }
 
 
-async def _prepare_ml_request(file, soundfont, description, prompt_mode, duration):
+async def _prepare_ml_request(file, soundfont, duration):
     from src.api import create_workspace
     
     # Validate soundfont
-    soundfont = (soundfont or "").strip().lower()
-    if soundfont not in ["snes", "gba", "nds", "ps2", "wii"]:
-        soundfont = "snes"
-    
+    soundfont = validate_soundfont_id(soundfont)
+
+    if duration not in {15, 30}:
+        raise HTTPException(400, detail=error_body("duration must be 15 or 30 seconds.", code="INVALID_DURATION"))
+    if file is None:
+        raise HTTPException(400, detail=error_body("A MIDI file is required for ML generation.", code="MISSING_INPUT"))
+
     # Validate ML dependencies for this specific soundfont
     diagnostics = await asyncio.to_thread(get_ml_diagnostics, soundfont)
     if not diagnostics["ml_available"]:
@@ -105,16 +150,7 @@ async def _prepare_ml_request(file, soundfont, description, prompt_mode, duratio
                 debug=diagnostics["recommended_action"],
             ),
         )
-    prompt_mode = (prompt_mode or "text").strip().lower()
-    if prompt_mode not in {"text", "audio"}:
-        raise HTTPException(400, detail=error_body("prompt_mode must be 'text' or 'audio'.", code="INVALID_PROMPT_MODE"))
-    if not description.strip():
-        raise HTTPException(400, detail=error_body("A text description is required.", code="MISSING_DESCRIPTION"))
-    if duration not in {15, 30}:
-        raise HTTPException(400, detail=error_body("duration must be 15 or 30 seconds.", code="INVALID_DURATION"))
-    if prompt_mode == "audio" and file is None:
-        raise HTTPException(400, detail=error_body("A MIDI file is required for audio prompt mode.", code="MISSING_INPUT"))
-    if file is not None and not is_allowed_extension(file.filename or ""):
+    if not is_allowed_extension(file.filename or ""):
         raise HTTPException(
             400,
             detail=error_body(
@@ -122,7 +158,7 @@ async def _prepare_ml_request(file, soundfont, description, prompt_mode, duratio
                 code="INVALID_EXTENSION",
             ),
         )
-    if file is not None and not is_allowed_content_type(file.content_type):
+    if not is_allowed_content_type(file.content_type):
         raise HTTPException(
             415,
             detail=error_body(
@@ -132,29 +168,28 @@ async def _prepare_ml_request(file, soundfont, description, prompt_mode, duratio
         )
 
     workspace = create_workspace()
-    input_basename = safe_midi_input_basename(file.filename or "input.mid") if file else "text_prompt.mid"
+    input_basename = safe_midi_input_basename(file.filename or "input.mid")
     input_path = workspace / input_basename
 
     try:
         read_size = 0
         chunk_size = 1024 * 1024
-        if file is not None:
-            with input_path.open("wb") as output_file:
-                while True:
-                    chunk = await file.read(chunk_size)
-                    if not chunk:
-                        break
-                    read_size += len(chunk)
-                    if read_size > MAX_UPLOAD_BYTES:
-                        raise HTTPException(
-                            413,
-                            detail=error_body(
-                                f"File exceeds maximum size ({MAX_UPLOAD_BYTES // (1024*1024)} MiB).",
-                                code="PAYLOAD_TOO_LARGE",
-                            ),
-                        )
-                    output_file.write(chunk)
-        return workspace, input_basename, soundfont, prompt_mode
+        with input_path.open("wb") as output_file:
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                read_size += len(chunk)
+                if read_size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        413,
+                        detail=error_body(
+                            f"File exceeds maximum size ({MAX_UPLOAD_BYTES // (1024*1024)} MiB).",
+                            code="PAYLOAD_TOO_LARGE",
+                        ),
+                    )
+                output_file.write(chunk)
+        return workspace, input_basename, soundfont
     except HTTPException:
         shutil.rmtree(workspace, ignore_errors=True)
         raise
@@ -166,7 +201,7 @@ async def _prepare_ml_request(file, soundfont, description, prompt_mode, duratio
         )
 
 
-async def _generate_ml(workspace, input_basename, soundfont, description, prompt_mode, duration, has_file, started_at, prepared_at, job=None):
+async def _generate_ml(workspace, input_basename, soundfont, duration, started_at, prepared_at, job=None):
     from src.api import _schedule_cleanup
 
     input_path = workspace / input_basename
@@ -175,7 +210,9 @@ async def _generate_ml(workspace, input_basename, soundfont, description, prompt
             "upload_validation": prepared_at - started_at,
             "queue_wait": time.perf_counter() - prepared_at,
             "model_loading": 0.0,
+            "baseline_remapping": 0.0,
             "midi_prompt_rendering": 0.0,
+            "conditioning_decode": 0.0,
             "musicgen_generation": 0.0,
             "audio_encoding": 0.0,
         }
@@ -183,53 +220,43 @@ async def _generate_ml(workspace, input_basename, soundfont, description, prompt
             log_event(
                 "info",
                 "upload",
-                "MIDI file received and saved" if has_file else "Text prompt received",
+                "MIDI file received and saved",
             )
         ]
-        descriptions = [description.strip()]
         stem = Path(input_basename).stem
-        safe_stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in stem).strip("_")[:200] or "song"
-        output_filename = f"ML_{soundfont.upper()}_{'text' if prompt_mode == 'text' else safe_stem}.wav"
+        safe_stem = "".join(c if c.isascii() and (c.isalnum() or c in "-_") else "_" for c in stem).strip("_")[:200] or "song"
+        output_filename = f"ML_{soundfont.upper()}_{safe_stem}.wav"
         output_wav_path = workspace / output_filename
 
-        if prompt_mode == "audio":
-            _set_stage(job, "rendering_prompt", 20, "Rendering MIDI conditioning audio")
-            stage_started = time.perf_counter()
-            soundfont_path = get_soundfont_path(soundfont)
-            if not soundfont_path.exists():
-                raise HTTPException(503, detail=error_body(f"Soundfont not found: {soundfont_path.name}", code="SOUNDFONT_NOT_FOUND"))
-            prompt_wav_path = await asyncio.to_thread(
-                render_midi_to_audio,
-                input_path,
-                soundfont_path,
-                "wav",
-                False,
-                0.35,
-                False,
-            )
-            timings["midi_prompt_rendering"] = time.perf_counter() - stage_started
-            processing_logs.append(log_event("info", "render", "MIDI rendered as audio prompt"))
+        conditioning = await _prepare_conditioning(input_path, soundfont, job, timings)
+        processing_logs.extend(conditioning.logs)
 
         _set_stage(job, "loading_model", 30, "Waiting for the MusicGen model")
         lock_started = time.perf_counter()
         async with _generation_lock:
             timings["generation_lock_wait"] = time.perf_counter() - lock_started
             stage_started = time.perf_counter()
-            inference = await asyncio.to_thread(get_inference_engine, soundfont, conditioning_type=prompt_mode)
+            inference = await asyncio.to_thread(get_inference_engine, soundfont, conditioning_type="audio")
             await asyncio.to_thread(inference.load_model)
             timings["model_loading"] = time.perf_counter() - stage_started
             device = str(getattr(inference, "device", "cpu"))
             gpu_before = await asyncio.to_thread(get_device_diagnostics, device)
-            _set_stage(job, "generating", 50, "Generating audio with MusicGen")
+            _set_stage(job, "conditioning", 40, "Decoding remapped MP3 for MusicGen")
             stage_started = time.perf_counter()
-            if prompt_mode == "audio":
-                generation = asyncio.create_task(asyncio.to_thread(
-                    inference.generate_from_audio, prompt_wav_path, output_wav_path, descriptions, duration
-                ))
-            else:
-                generation = asyncio.create_task(asyncio.to_thread(
-                    inference.generate_from_text, output_wav_path, descriptions, duration
-                ))
+            loop = asyncio.get_running_loop()
+            decoded_at = [stage_started]
+
+            def on_decoded():
+                decoded_at[0] = time.perf_counter()
+                def report():
+                    _set_stage(job, "generating", 50, "Generating audio with MusicGen Melody")
+                    processing_logs.append(log_event("info", "conditioning", "Remapped MP3 decoded for MusicGen"))
+                    processing_logs.append(log_event("info", "generate", "MusicGen Melody generation started"))
+                loop.call_soon_threadsafe(report)
+
+            generation = asyncio.create_task(asyncio.to_thread(
+                inference.generate_from_audio, conditioning.audio_path, output_wav_path, None, duration, on_decoded
+            ))
             try:
                 generated_path = await asyncio.wait_for(
                     asyncio.shield(generation), timeout=_GENERATION_TIMEOUT_SECONDS
@@ -250,7 +277,8 @@ async def _generate_ml(workspace, input_basename, soundfont, description, prompt
             except Exception:
                 await asyncio.to_thread(release_cuda_cache, device)
                 raise
-            timings["musicgen_generation"] = time.perf_counter() - stage_started
+            timings["conditioning_decode"] = decoded_at[0] - stage_started
+            timings["musicgen_generation"] = time.perf_counter() - decoded_at[0]
             gpu_after = await asyncio.to_thread(get_device_diagnostics, device)
         processing_logs.append(log_event("info", "encode", "MusicGen audio generated"))
 
@@ -260,7 +288,7 @@ async def _generate_ml(workspace, input_basename, soundfont, description, prompt
         output_mp3_path = generated_path.with_suffix(".mp3")
         await asyncio.to_thread(convert_to_mp3, generated_path, output_mp3_path)
         timings["audio_encoding"] = time.perf_counter() - stage_started
-        processing_logs.append(log_event("info", "encode", "Converted to MP3"))
+        processing_logs.append(log_event("info", "encode", "Final ML MP3 created"))
 
         checkpoint_path = get_checkpoint_path(soundfont)
         tool_versions = await asyncio.to_thread(get_tool_versions)
@@ -269,10 +297,16 @@ async def _generate_ml(workspace, input_basename, soundfont, description, prompt
             "input_filename": input_basename,
             "mode": "ml",
             "style": soundfont,
+            "conditioning_source": "baseline_remapped_mp3",
+            "conditioning_midi": conditioning.midi_path.name,
+            "conditioning_audio": conditioning.audio_path.name,
+            "selected_soundfont": conditioning.soundfont,
             "timestamp": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             "tool_versions": tool_versions,
             "checkpoint": checkpoint_path.name if checkpoint_path else None,
-            "fallback_to_base": checkpoint_path is None,
+            "checkpoint_available": checkpoint_path is not None,
+            "checkpoint_path": str(checkpoint_path) if checkpoint_path else None,
+            "fallback_to_base": not inference.checkpoint_loaded,
             "model_name": inference.model_name,
             "checkpoint_loaded": inference.checkpoint_loaded,
             "timings_seconds": timings,
@@ -292,8 +326,18 @@ async def _generate_ml(workspace, input_basename, soundfont, description, prompt
             "request_id": workspace.name,
             "audio_url": f"/download/audio/{workspace.name}/{output_mp3_path.name}",
             "prompt_soundfont": soundfont,
-            "description": descriptions[0],
-            "prompt_mode": prompt_mode,
+            "prompt_mode": "audio",
+            "conditioning_source": "baseline_remapped_mp3",
+            "conditioning_midi": conditioning.midi_path.name,
+            "conditioning_audio": conditioning.audio_path.name,
+            "conditioning_midi_url": f"/download/midi/{workspace.name}/{conditioning.midi_path.name}",
+            "conditioning_audio_url": f"/download/audio/{workspace.name}/{conditioning.audio_path.name}",
+            "selected_soundfont": soundfont,
+            "classifications": {str(ch): {"program": prog, "name": name} for ch, (prog, name) in conditioning.classifications.items()},
+            "model_name": inference.model_name,
+            "checkpoint": provenance["checkpoint"],
+            "checkpoint_loaded": inference.checkpoint_loaded,
+            "timings_seconds": timings,
             "duration_seconds": duration,
             "visualization": None,
             "method": "musicgen_ml",
@@ -302,6 +346,9 @@ async def _generate_ml(workspace, input_basename, soundfont, description, prompt
             "metadata": provenance,
         }
 
+    except ConditioningDecodeError as exc:
+        shutil.rmtree(workspace, ignore_errors=True)
+        raise HTTPException(500, detail=error_body("Could not decode the remapped MP3 for MusicGen.", code="CONDITIONING_DECODE_FAILED", debug=str(exc))) from exc
     except HTTPException:
         shutil.rmtree(workspace, ignore_errors=True)
         raise
@@ -317,11 +364,11 @@ async def _generate_ml(workspace, input_basename, soundfont, description, prompt
         )
 
 
-async def _run_job(job, workspace, input_basename, soundfont, description, prompt_mode, duration, has_file, started_at, prepared_at):
+async def _run_job(job, workspace, input_basename, soundfont, duration, started_at, prepared_at):
     job.update(status="running")
     try:
         result = await _generate_ml(
-            workspace, input_basename, soundfont, description, prompt_mode, duration, has_file, started_at, prepared_at, job
+            workspace, input_basename, soundfont, duration, started_at, prepared_at, job
         )
         job.update(status="complete", stage="complete", progress=100, message="Generation complete", result=result)
     except Exception as exc:
@@ -337,30 +384,26 @@ async def _run_job(job, workspace, input_basename, soundfont, description, promp
 async def remaster_ml(
     file: UploadFile | None = File(None),
     soundfont: str = Form("snes"),
-    description: str = Form(""),
-    prompt_mode: str = Form("text"),
     duration: int = Form(15),
 ):
-    """Generate audio using MusicGen from text or an optional MIDI audio prompt."""
+    """Generate audio using MusicGen conditioned on a MIDI file."""
     started_at = time.perf_counter()
-    workspace, input_basename, soundfont, prompt_mode = await _prepare_ml_request(
-        file, soundfont, description, prompt_mode, duration
+    workspace, input_basename, soundfont = await _prepare_ml_request(
+        file, soundfont, duration
     )
     prepared_at = time.perf_counter()
-    return await _generate_ml(workspace, input_basename, soundfont, description, prompt_mode, duration, file is not None, started_at, prepared_at)
+    return await _generate_ml(workspace, input_basename, soundfont, duration, started_at, prepared_at)
 
 
 @router.post("/remaster_ml/jobs", status_code=202)
 async def submit_ml_job(
     file: UploadFile | None = File(None),
     soundfont: str = Form("snes"),
-    description: str = Form(""),
-    prompt_mode: str = Form("text"),
     duration: int = Form(15),
 ):
     started_at = time.perf_counter()
-    workspace, input_basename, soundfont, prompt_mode = await _prepare_ml_request(
-        file, soundfont, description, prompt_mode, duration
+    workspace, input_basename, soundfont = await _prepare_ml_request(
+        file, soundfont, duration
     )
     prepared_at = time.perf_counter()
     job_id = uuid.uuid4().hex
@@ -368,7 +411,7 @@ async def submit_ml_job(
            "message": "Queued for generation", "error": None, "result": None}
     _jobs[job_id] = job
     task = asyncio.create_task(_run_job(
-        job, workspace, input_basename, soundfont, description, prompt_mode, duration, file is not None, started_at, prepared_at
+        job, workspace, input_basename, soundfont, duration, started_at, prepared_at
     ))
     _job_tasks.add(task)
     task.add_done_callback(_job_tasks.discard)

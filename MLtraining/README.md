@@ -1,6 +1,6 @@
 # ML Training Checkpoints
 
-This folder contains fine-tuned MusicGen model checkpoints for each console soundfont.
+Fine-tuned MusicGen checkpoints are optional and are kept locally, not committed to the repository.
 
 ## File naming convention
 
@@ -9,23 +9,33 @@ Each checkpoint must be named according to its target soundfont:
 - `best_model_snes.pt` - SNES (Super Nintendo) soundfont model
 - `best_model_gba.pt` - GBA (Game Boy Advance) soundfont model
 - `best_model_nds.pt` - NDS (Nintendo DS) soundfont model
-- `best_model_ps2.pt` - PS2 (PlayStation 2) soundfont model
 - `best_model_wii.pt` - Wii soundfont model
 
-## Current status
-
-- ✅ **SNES**: `best_model_snes.pt` (trained)
-- ⏳ **GBA**: `best_model_gba.pt` (pending)
-- ⏳ **NDS**: `best_model_nds.pt` (pending)
-- ⏳ **PS2**: `best_model_ps2.pt` (pending)
-- ⏳ **Wii**: `best_model_wii.pt` (pending)
+The PS2 training scripts remain available as archived research material, but
+PS2 checkpoints are not supported by the runtime.
 
 ## How it works
 
-1. The backend automatically detects which checkpoints exist
-2. The frontend queries `/api/ml/available_soundfonts` on startup
-3. Only soundfonts with checkpoints are enabled in ML mode
-4. Each model is loaded lazily when first requested and cached in memory
+For each soundfont, the backend searches these locations in order and uses the
+first existing regular file:
+
+1. `MUSICGEN_CHECKPOINT_PATH`, if set. The `{soundfont}` placeholder is replaced
+   with the selected soundfont, for example `D:\models\best_model_{soundfont}.pt`.
+2. `MLtraining/checkpoints/best_model_{soundfont}.pt`
+3. `MLtraining/best_model_{soundfont}.pt`
+4. `checkpoints/best_model_{soundfont}.pt`
+5. `MLtraining/best_model.pt` (legacy SNES fallback only)
+
+An override without the placeholder explicitly selects the same file for each
+soundfont. A missing override or a directory is skipped in favor of the next
+location. If no checkpoint exists, the base MusicGen model remains available.
+Models are loaded lazily and fine-tuned engines are isolated by soundfont.
+
+`/api/ml/health?soundfont=nds` reports checkpoint availability and path, whether
+the currently selected checkpoint is loaded in a cached engine, and whether
+discovery would fall back to the base model. Generation metadata also reports
+these fields; its `fallback_to_base` reflects whether weights were actually
+loaded for that generation.
 
 ## Training new models
 
@@ -33,19 +43,17 @@ When training a new model for a soundfont:
 
 1. Fine-tune MusicGen on audio samples from that console
 2. Save the language model weights as `best_model_{soundfont}.pt`
-3. Place the checkpoint in this folder
-4. Restart the app - the new soundfont will automatically appear in ML mode
+3. Place the checkpoint in one of the locations above
+4. Request that soundfont in ML mode; no checkpoint is required to use the base model
 
 ## Technical details
 
-- Text model: `facebook/musicgen-small` by default for text-only prompts
-- Melody model: `facebook/musicgen-melody` for audio-conditioned prompts
-- `MUSICGEN_MODEL_NAME` remains available as a legacy override and takes
-  precedence over both conditioning-specific model variables
+- Melody model: `facebook/musicgen-melody` for MIDI-conditioned generation;
+  `MUSICGEN_MELODY_MODEL_NAME` can override it with a compatible melody model
 - Checkpoint contains: Language model state dict only
 - Backend loads base MusicGen, then applies checkpoint weights via `lm.load_state_dict()`
-- Inference engines are cached by model and conditioning type, so the shared
-  text model is not loaded once per soundfont.
+- Base-model inference engines are shared across soundfonts; checkpoint-backed
+  engines are isolated by soundfont.
 
 ## Installing ML dependencies
 

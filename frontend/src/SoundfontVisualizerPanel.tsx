@@ -54,7 +54,6 @@ const PROFILE_LABELS: Record<SoundfontId, string> = {
   snes: 'SNES',
   gba: 'GBA',
   nds: 'NDS',
-  ps2: 'PS2',
   wii: 'Wii',
 };
 

@@ -73,3 +73,28 @@ def test_baseline_operation_remains_available_without_ml(monkeypatch, minimal_mi
 
     assert diagnostics["ml_available"] is False
     assert len(remapped.tracks) > 0
+
+
+def test_checkpoint_diagnostics_distinguish_discovery_and_loading(monkeypatch, tmp_path):
+    checkpoint = tmp_path / "best_model_nds.pt"
+    checkpoint.touch()
+    monkeypatch.setattr(ml_inference, "get_checkpoint_path", lambda style: checkpoint if style == "nds" else None)
+    engine = SimpleNamespace(checkpoint_loaded=False, checkpoint_path=None)
+    monkeypatch.setattr(ml_inference, "_inference_instances", {
+        ("mock", "text", "nds", str(checkpoint)): engine,
+    })
+
+    diagnostics = ml_inference.get_ml_diagnostics("nds")
+    assert diagnostics["checkpoint_available"] is True
+    assert diagnostics["checkpoint_path"] == str(checkpoint)
+    assert diagnostics["checkpoint_loaded"] is False
+    assert diagnostics["fallback_to_base"] is False
+
+    engine.checkpoint_loaded = True
+    engine.checkpoint_path = checkpoint
+    assert ml_inference.get_ml_diagnostics("nds")["checkpoint_loaded"] is True
+    other_style = ml_inference.get_ml_diagnostics("gba")
+    assert other_style["checkpoint_available"] is False
+    assert other_style["checkpoint_path"] is None
+    assert other_style["checkpoint_loaded"] is False
+    assert other_style["fallback_to_base"] is True

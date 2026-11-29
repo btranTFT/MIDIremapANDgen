@@ -78,7 +78,6 @@ const SOURCE_STYLE_OPTIONS: Array<{ value: SoundfontId | ''; label: string }> = 
   { value: 'snes', label: 'SNES' },
   { value: 'gba', label: 'GBA' },
   { value: 'nds', label: 'NDS' },
-  { value: 'ps2', label: 'PS2' },
   { value: 'wii', label: 'Wii' },
 ];
 

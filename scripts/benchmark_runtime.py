@@ -9,7 +9,7 @@ Proposal citation:
     Deliverable 5: Documentation and evaluation results.
 
 Usage (from repo root, with backend venv active):
-    python scripts/benchmark_runtime.py --corpus data/eval_corpus --styles snes gba nds ps2 wii
+    python scripts/benchmark_runtime.py --corpus data/eval_corpus --styles snes gba nds wii
     python scripts/benchmark_runtime.py --corpus data/eval_corpus --styles snes --output results/runtime.csv
 
 Output:
@@ -37,7 +37,7 @@ if str(_BACKEND) not in sys.path:
 
 from src.instrument_mapper import get_channel_classifications, remap_midi
 from src.audio_renderer import render_midi_to_audio, check_dependencies
-from src.soundfonts import get_soundfont_path
+from src.soundfonts import get_soundfont_path, list_soundfonts
 
 try:
     import mido
@@ -45,7 +45,7 @@ except ImportError:
     print("ERROR: mido not found. Activate the backend venv first.", file=sys.stderr)
     sys.exit(1)
 
-VALID_STYLES = ["snes", "gba", "nds", "ps2", "wii"]
+VALID_STYLES = [soundfont["id"] for soundfont in list_soundfonts()]
 
 
 def _benchmark_baseline(midi_path: Path, style: str, tmp_dir: Path) -> tuple[float, str | None]:
@@ -164,7 +164,7 @@ def main():
         nargs="+",
         choices=VALID_STYLES,
         default=VALID_STYLES,
-        help="Console styles to benchmark (default: all five).",
+        help="Console styles to benchmark (default: all supported styles).",
     )
     parser.add_argument(
         "--output",

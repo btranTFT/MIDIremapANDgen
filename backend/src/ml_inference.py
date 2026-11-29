@@ -2,10 +2,13 @@
 
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 import soundfile as sf
+
+from src.soundfonts import list_soundfonts, normalize_soundfont_id
+from src.audio_renderer import ConditioningDecodeError, decode_mp3_to_wav
 
 try:
     import torch
@@ -71,7 +74,7 @@ def check_ml_dependencies(soundfont_id: Optional[str] = None) -> dict:
     else:
         # Check all soundfonts
         available_soundfonts = []
-        for sf_id in ["snes", "gba", "nds", "ps2", "wii"]:
+        for sf_id in (soundfont["id"] for soundfont in list_soundfonts()):
             checkpoint_path = get_checkpoint_path(sf_id)
             if checkpoint_path and checkpoint_path.exists():
                 available_soundfonts.append(sf_id)
@@ -84,7 +87,13 @@ def check_ml_dependencies(soundfont_id: Optional[str] = None) -> dict:
 def get_ml_diagnostics(soundfont_id: str = "snes") -> dict:
     """Return user-facing ML capability diagnostics without loading a model."""
     checkpoint_path = get_checkpoint_path(soundfont_id)
-    checkpoint_available = bool(checkpoint_path and checkpoint_path.exists())
+    checkpoint_available = checkpoint_path is not None
+    checkpoint_loaded = any(
+        getattr(engine, "checkpoint_loaded", False)
+        and getattr(engine, "checkpoint_path", None) == checkpoint_path
+        for key, engine in tuple(_inference_instances.items())
+        if len(key) == 4 and key[2] == soundfont_id
+    )
     reasons: list[str] = []
     recommended_actions: list[str] = []
     if torch is None:
@@ -113,6 +122,8 @@ def get_ml_diagnostics(soundfont_id: str = "snes") -> dict:
         "audiocraft_error": _AUDIOCRAFT_IMPORT_ERROR,
         "checkpoint_available": checkpoint_available,
         "checkpoint_path": str(checkpoint_path) if checkpoint_path else None,
+        "checkpoint_loaded": checkpoint_loaded,
+        "fallback_to_base": not checkpoint_available,
         "ml_available": torch is not None and _AUDIOCRAFT_AVAILABLE,
         "ml_reason": reason,
         "recommended_action": recommended_action,
@@ -123,40 +134,35 @@ def get_ml_diagnostics(soundfont_id: str = "snes") -> dict:
 
 def get_checkpoint_path(soundfont_id: str = "snes") -> Optional[Path]:
     """Get the path to the fine-tuned model checkpoint for a specific soundfont."""
-    # Check env var first (can use {soundfont} placeholder)
+    soundfont_id = normalize_soundfont_id(soundfont_id)
     env_path = os.getenv("MUSICGEN_CHECKPOINT_PATH")
+    candidates = []
     if env_path:
-        return Path(env_path.replace("{soundfont}", soundfont_id))
-    
-    # Default: backend/../MLtraining/best_model_{soundfont}.pt
-    # For backwards compatibility, also check best_model.pt for snes
-    backend_root = Path(__file__).resolve().parent.parent
-    mltraining_dir = backend_root.parent / "MLtraining"
-    
-    # Try soundfont-specific checkpoint first
-    specific_path = mltraining_dir / f"best_model_{soundfont_id}.pt"
-    if specific_path.exists():
-        return specific_path
-    
-    # Fall back to generic best_model.pt (only for SNES for backwards compatibility)
+        candidates.append(Path(env_path.replace("{soundfont}", soundfont_id)))
+
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    mltraining_dir = repo_root / "MLtraining"
+    filename = f"best_model_{soundfont_id}.pt"
+    candidates.extend([
+        mltraining_dir / "checkpoints" / filename,
+        mltraining_dir / filename,
+        repo_root / "checkpoints" / filename,
+    ])
     if soundfont_id == "snes":
-        generic_path = mltraining_dir / "best_model.pt"
-        if generic_path.exists():
-            return generic_path
-    
-    return None
+        candidates.append(mltraining_dir / "best_model.pt")
+
+    return next((path for path in candidates if path.is_file()), None)
 
 
-def get_model_config(conditioning_type: str = "text") -> dict:
+def get_model_config(conditioning_type: str = "audio") -> dict:
     """Get ML model configuration."""
-    legacy_model_name = os.getenv("MUSICGEN_MODEL_NAME")
-    default_model_name = (
-        os.getenv("MUSICGEN_MELODY_MODEL_NAME", "facebook/musicgen-melody")
-        if conditioning_type == "audio"
-        else os.getenv("MUSICGEN_TEXT_MODEL_NAME", "facebook/musicgen-small")
-    )
+    if conditioning_type != "audio":
+        raise ValueError("MusicGen supports audio conditioning only.")
+    model_name = os.getenv("MUSICGEN_MELODY_MODEL_NAME", "facebook/musicgen-melody")
+    if model_name.strip().lower() == "facebook/musicgen-small":
+        raise ValueError("MUSICGEN_MELODY_MODEL_NAME must identify an audio-conditioned melody model.")
     return {
-        "model_name": legacy_model_name or default_model_name,
+        "model_name": model_name,
         "duration": float(os.getenv("MUSICGEN_DURATION", "15.0")),
         "device": os.getenv(
             "MUSICGEN_DEVICE",
@@ -198,7 +204,8 @@ def release_cuda_cache(device: str) -> None:
 class MusicGenInference:
     """Wrapper for MusicGen model loading and inference."""
     
-    def __init__(self, soundfont_id: str = "snes", conditioning_type: str = "text"):
+    def __init__(self, soundfont_id: str = "snes", conditioning_type: str = "audio"):
+        soundfont_id = normalize_soundfont_id(soundfont_id)
         if torch is None or not _AUDIOCRAFT_AVAILABLE:
             raise RuntimeError(
                 "audiocraft not installed. Install with: pip install audiocraft"
@@ -208,6 +215,7 @@ class MusicGenInference:
         self.conditioning_type = conditioning_type
         self.model = None
         self.checkpoint_loaded = False
+        self.checkpoint_path: Optional[Path] = None
         self.config = get_model_config(conditioning_type)
         self.model_name = self.config["model_name"]
         self.device = self.config["device"]
@@ -228,7 +236,7 @@ class MusicGenInference:
         model = MusicGen.get_pretrained(self.model_name, device=self.device)
         checkpoint_loaded = False
         
-        # Fine-tuned checkpoints are optional; base MusicGen supports text-only use.
+        # Fine-tuned checkpoints are optional.
         checkpoint_path = get_checkpoint_path(self.soundfont_id)
         if checkpoint_path and checkpoint_path.exists():
             print(f"[ML] Loading checkpoint from {checkpoint_path}")
@@ -265,6 +273,7 @@ class MusicGenInference:
         )
         self.model = model
         self.checkpoint_loaded = checkpoint_loaded
+        self.checkpoint_path = checkpoint_path if checkpoint_loaded else None
         
         print(f"[ML] Model ready for inference ({self.soundfont_id.upper()})")
     
@@ -274,12 +283,13 @@ class MusicGenInference:
         output_path: Path,
         descriptions: Optional[list[str]] = None,
         generation_duration_s: Optional[float] = None,
+        on_decoded: Optional[Callable[[], None]] = None,
     ) -> Path:
         """
         Generate audio conditioned on an audio prompt (melody).
         
         Args:
-            audio_prompt_path: Path to WAV file to use as melody/prompt
+            audio_prompt_path: Path to the remapped MP3 used as melody/prompt
             output_path: Path where generated audio will be saved
             descriptions: Optional text descriptions (list of strings)
         
@@ -291,11 +301,19 @@ class MusicGenInference:
         
         print(f"[ML] Generating audio conditioned on {audio_prompt_path.name}")
         
-        # Load audio prompt via soundfile (avoids torchcodec/FFmpeg requirement)
         from math import gcd
         from scipy.signal import resample_poly
 
-        audio_np, sr = sf.read(str(audio_prompt_path), dtype="float32", always_2d=True)
+        decoded_path = audio_prompt_path.with_name(audio_prompt_path.stem + "_decoded.wav")
+        decode_mp3_to_wav(audio_prompt_path, decoded_path)
+        try:
+            audio_np, sr = sf.read(str(decoded_path), dtype="float32", always_2d=True)
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise ConditioningDecodeError(f"Cannot read decoded remapped MP3 audio: {exc}") from exc
+        if not len(audio_np) or sr <= 0:
+            raise ConditioningDecodeError("Cannot decode remapped MP3: decoded audio is empty.")
+        if on_decoded:
+            on_decoded()
         # soundfile returns [samples, channels] -- transpose to [channels, samples]
         melody = torch.from_numpy(audio_np.T)
 
@@ -362,49 +380,8 @@ class MusicGenInference:
         print(f"[ML] Generated audio saved to {output_path.name}")
         return output_path
 
-    def generate_from_text(
-        self,
-        output_path: Path,
-        descriptions: list[str],
-        generation_duration_s: float,
-    ) -> Path:
-        """Generate audio from text descriptions without an audio prompt."""
-        if self.model is None:
-            self.load_model()
-
-        duration_s = float(generation_duration_s)
-        self.model.set_generation_params(
-            duration=duration_s,
-            top_k=self.config["top_k"],
-            top_p=self.config["top_p"],
-            temperature=self.config["temperature"],
-        )
-        print(f"[ML] Text description: {descriptions[0]}")
-        print(f"[ML] Target duration: {duration_s:.2f}s")
-        with torch.inference_mode():
-            generated = self.model.generate(
-                descriptions=descriptions,
-                progress=True,
-            )
-
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        audio_tensor = generated[0].cpu()
-        target_samples = int(round(duration_s * self.model.sample_rate))
-        current_samples = int(audio_tensor.shape[-1])
-        if current_samples != target_samples:
-            if current_samples > target_samples:
-                audio_tensor = audio_tensor[..., :target_samples]
-            else:
-                audio_tensor = torch.nn.functional.pad(
-                    audio_tensor, (0, target_samples - current_samples)
-                )
-        sf.write(str(output_path), audio_tensor.numpy().T, self.model.sample_rate)
-        print(f"[ML] Generated audio saved to {output_path.name}")
-        return output_path
-
-
 # Global instances keyed by model and conditioning type. Instances with
-# soundfont-specific checkpoints also include the soundfont ID so fine-tuned
+# soundfont-specific checkpoints also include the soundfont ID and path so fine-tuned
 # styles cannot be reused across requests. Instances without checkpoints remain
 # shared as base models across soundfonts.
 _inference_instances: dict[tuple[str, ...], MusicGenInference] = {}
@@ -412,17 +389,18 @@ _inference_instances: dict[tuple[str, ...], MusicGenInference] = {}
 
 def get_inference_engine(
     soundfont_id: str = "snes",
-    conditioning_type: str = "text",
+    conditioning_type: str = "audio",
 ) -> MusicGenInference:
     """Get or create an inference instance for the model/conditioning pair."""
     global _inference_instances
+    soundfont_id = normalize_soundfont_id(soundfont_id)
     model_name = get_model_config(conditioning_type)["model_name"]
 
     checkpoint_path = get_checkpoint_path(soundfont_id)
-    has_soundfont_checkpoint = bool(checkpoint_path and checkpoint_path.exists())
+    has_soundfont_checkpoint = bool(checkpoint_path and checkpoint_path.is_file())
 
     if has_soundfont_checkpoint:
-        key = (model_name, conditioning_type, soundfont_id)
+        key = (model_name, conditioning_type, soundfont_id, str(checkpoint_path))
     else:
         key = (model_name, conditioning_type)
 

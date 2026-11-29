@@ -29,9 +29,10 @@ export interface RemasterResult {
   audio_error?: string;
   soundfont?: string;
   prompt_soundfont?: string;
+  conditioning_midi_url?: string;
+  conditioning_audio_url?: string;
   method?: string;
-  description?: string;
-  prompt_mode?: 'text' | 'audio';
+  prompt_mode?: 'audio';
   duration_seconds?: 15 | 30;
   metadata_url?: string;
   metadata?: ProvenanceMetadata;
@@ -302,12 +303,13 @@ export function ResultPanel({
             )}
             <p>Selected soundfont for the next operation: <strong>{selectedSoundfont.toUpperCase()}</strong></p>
             <p>Soundfont used by this result: <strong>{resultSoundfont?.toUpperCase() ?? 'Unknown'}</strong></p>
-            {isStale && <p className="warning" role="status">Previous result: {isMlResult ? 'generated' : 'rendered'} using {resultSoundfont?.toUpperCase()}. {isMlResult ? `Generate again using ${selectedSoundfont.toUpperCase()}.` : `Select it again to edit, or remaster using ${selectedSoundfont.toUpperCase()}.`}</p>}
-            {result.description && (
-              <p>
-                Description: <em>{result.description}</em>
-              </p>
+            {isMlResult && result.conditioning_midi_url && (
+              <p><a href={resolveUrl(result.conditioning_midi_url)} download>Download conditioning MIDI</a></p>
             )}
+            {isMlResult && result.conditioning_audio_url && (
+              <p><a href={resolveUrl(result.conditioning_audio_url)} download>Download conditioning MP3</a></p>
+            )}
+            {isStale && <p className="warning" role="status">Previous result: {isMlResult ? 'generated' : 'rendered'} using {resultSoundfont?.toUpperCase()}. {isMlResult ? `Generate again using ${selectedSoundfont.toUpperCase()}.` : `Select it again to edit, or remaster using ${selectedSoundfont.toUpperCase()}.`}</p>}
           </div>
 
           {(result.metadata_url ?? result.metadata) && (

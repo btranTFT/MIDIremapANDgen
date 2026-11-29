@@ -3,6 +3,10 @@
 import re
 from pathlib import Path
 
+from fastapi import HTTPException
+
+from src.soundfonts import normalize_soundfont_id
+
 # Allowlist: only these extensions and content-types for uploads
 ALLOWED_MIDI_EXTENSIONS = (".mid", ".midi")
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MiB
@@ -39,6 +43,13 @@ def error_body(
     if next_step:
         body["next_step"] = next_step
     return body
+
+
+def validate_soundfont_id(value: str) -> str:
+    try:
+        return normalize_soundfont_id(value)
+    except ValueError as exc:
+        raise HTTPException(400, detail=error_body(str(exc), code="INVALID_SOUNDFONT")) from exc
 
 
 def sanitize_basename(name: str) -> str:

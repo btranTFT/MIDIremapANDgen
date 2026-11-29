@@ -39,7 +39,7 @@ from src.feature_extractor import extract_features_from_channel, get_active_chan
 from src.evaluation.melody_similarity import melody_contour_similarity
 from src.evaluation.onset_alignment import onset_alignment_fmeasure
 
-VALID_STYLES = ["snes", "gba", "nds", "ps2", "wii"]
+VALID_STYLES = ["snes", "gba", "nds", "wii"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -262,8 +262,9 @@ class TestAPIRemaster:
         assert "status" in body
         assert "dependencies" in body
         assert "ml_available" in body
-        assert "available_styles" in body
+        assert set(body["available_styles"]) == set(VALID_STYLES)
         assert "ml_available_styles" in body
+        assert set(body["ml_available_styles"]) in (set(), set(VALID_STYLES))
         assert "max_upload_bytes" in body
 
     def test_soundfonts_endpoint(self):
@@ -273,8 +274,21 @@ class TestAPIRemaster:
         body = resp.json()
         assert isinstance(body, list)
         ids = [sf["id"] for sf in body]
-        for style in ["snes", "gba", "nds", "ps2", "wii"]:
-            assert style in ids, f"{style} missing from /api/soundfonts"
+        assert ids == VALID_STYLES
+
+    @pytest.mark.parametrize("endpoint", ["/api/remaster", "/api/remaster/analyze"])
+    @pytest.mark.parametrize("field", ["soundfont", "source_style"])
+    def test_removed_soundfont_rejected(self, endpoint, field, minimal_midi_path):
+        client = TestClient(app)
+        with open(minimal_midi_path, "rb") as midi:
+            response = client.post(
+                endpoint,
+                data={field: "PS2"},
+                files={"file": ("test.mid", midi, "audio/midi")},
+            )
+        assert response.status_code == 400
+        assert response.json()["code"] == "INVALID_SOUNDFONT"
+        assert "ps2" in response.json()["detail"].lower()
 
     def test_advanced_analyze_returns_editor_data(self, minimal_midi_path):
         client = TestClient(app, raise_server_exceptions=True)

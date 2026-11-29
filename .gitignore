@@ -44,6 +44,8 @@ frontend/.vite/
 *.pt
 *.pth
 *.ckpt
+*.safetensors
+checkpoints/
 MLtraining/logs/
 MLtraining/checkpoints/
 MLtraining/outputs/

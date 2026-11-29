@@ -1,9 +1,11 @@
-"""Tests for conditioning-specific MusicGen model selection and caching."""
+"""Tests for MusicGen Melody model selection and caching."""
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import src.ml_inference as ml_inference
 from src.ml_inference import get_model_config
@@ -25,12 +27,28 @@ def test_checkpoint_specific_engines_are_isolated_by_soundfont(monkeypatch, tmp_
     monkeypatch.setattr(ml_inference, "MusicGenInference", lambda soundfont, conditioning: _FakeEngine(soundfont, conditioning))
     _reset_engine_cache()
 
-    snes_engine = ml_inference.get_inference_engine("snes", "text")
-    gba_engine = ml_inference.get_inference_engine("gba", "text")
+    snes_engine = ml_inference.get_inference_engine("snes", "audio")
+    gba_engine = ml_inference.get_inference_engine("gba", "audio")
 
     assert snes_engine is not gba_engine
     assert snes_engine.soundfont_id == "snes"
     assert gba_engine.soundfont_id == "gba"
+
+
+def test_changing_checkpoint_path_creates_new_engine(monkeypatch, tmp_path):
+    paths = [tmp_path / "first.pt", tmp_path / "second.pt"]
+    for path in paths:
+        path.touch()
+    selected = [paths[0]]
+    monkeypatch.setattr(ml_inference, "get_checkpoint_path", lambda soundfont: selected[0])
+    monkeypatch.setattr(ml_inference, "MusicGenInference", lambda soundfont, conditioning: _FakeEngine(soundfont, conditioning))
+    monkeypatch.setattr(ml_inference, "_inference_instances", {})
+
+    first = ml_inference.get_inference_engine("nds")
+    selected[0] = paths[1]
+    second = ml_inference.get_inference_engine("nds")
+
+    assert first is not second
 
 
 def test_base_model_engine_is_shared_when_no_checkpoint_exists(monkeypatch):
@@ -38,24 +56,11 @@ def test_base_model_engine_is_shared_when_no_checkpoint_exists(monkeypatch):
     monkeypatch.setattr(ml_inference, "MusicGenInference", lambda soundfont, conditioning: _FakeEngine(soundfont, conditioning))
     _reset_engine_cache()
 
-    snes_engine = ml_inference.get_inference_engine("snes", "text")
-    gba_engine = ml_inference.get_inference_engine("gba", "text")
+    snes_engine = ml_inference.get_inference_engine("snes", "audio")
+    gba_engine = ml_inference.get_inference_engine("gba", "audio")
 
     assert gba_engine is snes_engine
     assert gba_engine.soundfont_id == "gba"
-
-
-def test_text_and_audio_engines_remain_distinct(monkeypatch):
-    monkeypatch.setattr(ml_inference, "get_checkpoint_path", lambda soundfont: None)
-    monkeypatch.setattr(ml_inference, "MusicGenInference", lambda soundfont, conditioning: _FakeEngine(soundfont, conditioning))
-    _reset_engine_cache()
-
-    text_engine = ml_inference.get_inference_engine("gba", "text")
-    audio_engine = ml_inference.get_inference_engine("gba", "audio")
-
-    assert audio_engine is not text_engine
-    assert text_engine.conditioning_type == "text"
-    assert audio_engine.conditioning_type == "audio"
 
 
 class _FakeEngine:
@@ -64,24 +69,27 @@ class _FakeEngine:
         self.conditioning_type = conditioning_type
 
 
-def test_default_text_model(monkeypatch):
-    monkeypatch.delenv("MUSICGEN_MODEL_NAME", raising=False)
-    monkeypatch.delenv("MUSICGEN_TEXT_MODEL_NAME", raising=False)
-    assert get_model_config("text")["model_name"] == "facebook/musicgen-small"
-
-
 def test_default_melody_model(monkeypatch):
-    monkeypatch.delenv("MUSICGEN_MODEL_NAME", raising=False)
     monkeypatch.delenv("MUSICGEN_MELODY_MODEL_NAME", raising=False)
-    assert get_model_config("audio")["model_name"] == "facebook/musicgen-melody"
+    monkeypatch.setenv("MUSICGEN_MODEL_NAME", "facebook/musicgen-small")
+    monkeypatch.setenv("MUSICGEN_TEXT_MODEL_NAME", "facebook/musicgen-small")
+    assert get_model_config()["model_name"] == "facebook/musicgen-melody"
 
 
-def test_legacy_model_name_overrides_conditioning_profiles(monkeypatch):
-    monkeypatch.setenv("MUSICGEN_MODEL_NAME", "test/legacy-musicgen")
-    monkeypatch.setenv("MUSICGEN_TEXT_MODEL_NAME", "test/text-model")
+def test_melody_model_override(monkeypatch):
     monkeypatch.setenv("MUSICGEN_MELODY_MODEL_NAME", "test/melody-model")
-    assert get_model_config("text")["model_name"] == "test/legacy-musicgen"
-    assert get_model_config("audio")["model_name"] == "test/legacy-musicgen"
+    assert get_model_config("audio")["model_name"] == "test/melody-model"
+
+
+def test_small_model_cannot_be_selected_as_melody_override(monkeypatch):
+    monkeypatch.setenv("MUSICGEN_MELODY_MODEL_NAME", "facebook/musicgen-small")
+    with pytest.raises(ValueError, match="audio-conditioned"):
+        get_model_config()
+
+
+def test_other_conditioning_types_are_rejected():
+    with pytest.raises(ValueError, match="audio conditioning"):
+        get_model_config("text")
 
 
 def test_model_loading_retries_after_failure_and_reuses_success(monkeypatch):
@@ -104,7 +112,7 @@ def test_model_loading_retries_after_failure_and_reuses_success(monkeypatch):
         "model_name": "mock", "device": "cpu", "duration": 15,
         "top_k": 250, "top_p": 0.0, "temperature": 1.0,
     })
-    engine = ml_inference.MusicGenInference("snes", "text")
+    engine = ml_inference.MusicGenInference("snes", "audio")
     with pytest.raises(RuntimeError, match="initialization failed"):
         engine.load_model()
     assert engine.model is None
@@ -113,6 +121,63 @@ def test_model_loading_retries_after_failure_and_reuses_success(monkeypatch):
     engine.load_model()
     assert engine.model is model
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("duration", [15, 30])
+def test_audio_inference_uses_chroma_only(monkeypatch, tmp_path, duration):
+    class Tensor:
+        def __init__(self, value):
+            self.value = np.asarray(value)
+            self.shape = self.value.shape
+
+        def unsqueeze(self, axis):
+            return Tensor(np.expand_dims(self.value, axis))
+
+        def to(self, device):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self.value
+
+    calls = []
+
+    class MelodyModel:
+        sample_rate = 4
+
+        def set_generation_params(self, **kwargs):
+            assert kwargs["duration"] == duration
+
+        def generate_with_chroma(self, **kwargs):
+            calls.append(kwargs)
+            return [Tensor(np.zeros((1, duration * self.sample_rate)))]
+
+        def generate(self, **kwargs):
+            pytest.fail("Unconditioned generation must not be called")
+
+    output = tmp_path / "output.wav"
+    written = []
+    monkeypatch.setattr(ml_inference, "torch", SimpleNamespace(
+        from_numpy=Tensor, inference_mode=nullcontext,
+    ))
+    monkeypatch.setattr(ml_inference.sf, "read", lambda *args, **kwargs: (np.zeros((4, 1)), 4))
+    monkeypatch.setattr(ml_inference.sf, "write", lambda path, audio, rate: written.append((path, audio.shape, rate)))
+    decoded = []
+    monkeypatch.setattr(ml_inference, "decode_mp3_to_wav", lambda source, target: decoded.append((source, target)))
+    engine = object.__new__(ml_inference.MusicGenInference)
+    engine.soundfont_id = "nds"
+    engine.device = "cpu"
+    engine.model = MelodyModel()
+    engine.config = {"duration": 15, "top_k": 250, "top_p": 0.0, "temperature": 1.0}
+
+    assert engine.generate_from_audio(tmp_path / "prompt.mp3", output, generation_duration_s=duration) == output
+    assert decoded == [(tmp_path / "prompt.mp3", tmp_path / "prompt_decoded.wav")]
+    assert len(calls) == 1
+    assert calls[0]["melody_wavs"].shape == (1, 1, 4)
+    assert calls[0]["melody_sample_rate"] == 4
+    assert written == [(str(output), (duration * 4, 1), 4)]
 
 
 def test_cuda_diagnostics_tolerate_unavailable_memory_stats(monkeypatch):

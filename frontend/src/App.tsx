@@ -13,7 +13,6 @@ import { ResultPanel } from './ResultPanel';
 import { SoundfontVisualizerPanel } from './SoundfontVisualizerPanel';
 import {
   UploadPanel,
-  type MlPromptMode,
   type RemasterMode,
   type SoundfontId,
 } from './UploadPanel';
@@ -42,13 +41,11 @@ function App() {
   const [file, setFile] = useState<File | null>(null);
   const [soundfont, setSoundfont] = useState<SoundfontId>('snes');
   const [mode, setMode] = useState<RemasterMode>('baseline');
-  const [mlPromptMode, setMlPromptMode] = useState<MlPromptMode>('text');
   const [mlDuration, setMlDuration] = useState<15 | 30>(15);
   const [advancedEnabled, setAdvancedEnabled] = useState(false);
   const [analysis, setAnalysis] = useState<AdvancedAnalysisResult | null>(null);
   const [channelOverrides, setChannelOverrides] = useState<Record<string, ChannelOverride>>({});
   const [sourceStyle, setSourceStyle] = useState<SoundfontId | ''>('');
-  const [description, setDescription] = useState<string>('');
   const [mlAvailableSoundfonts, setMlAvailableSoundfonts] = useState<string[]>(
     [],
   );
@@ -212,7 +209,7 @@ function App() {
 
   const handleUpload = async () => {
     if (mode === 'ml' && mlSubmitting.current) return;
-    if (!file && (mode === 'baseline' || mlPromptMode === 'audio')) return;
+    if (!file) return;
     if (mode === 'baseline' && advancedEnabled && !analysis) {
       await handleAnalyze();
       return;
@@ -243,7 +240,6 @@ function App() {
         formData.append('source_style', sourceStyle);
       }
       if (mode === 'ml') {
-        formData.append('prompt_mode', mlPromptMode);
         formData.append('duration', String(mlDuration));
       }
       if (mode === 'baseline' && advancedEnabled && analysis) {
@@ -252,17 +248,7 @@ function App() {
       } else if (file) {
         formData.append('file', file);
       }
-      if (mode === 'ml' && description.trim()) {
-        formData.append('description', description.trim());
-      }
-
-      addLog(
-        mode === 'ml' && mlPromptMode === 'text'
-          ? 'Sending text prompt to backend...'
-          : 'Uploading file to backend...',
-        'info',
-        'upload',
-      );
+      addLog('Uploading file to backend...', 'info', 'upload');
 
       const timeoutMs = mode === 'ml' ? 1800000 : 300000;
       // Debug logging: log request details
@@ -387,11 +373,9 @@ function App() {
                 file={file}
             soundfont={soundfont}
             mode={mode}
-            mlPromptMode={mlPromptMode}
             mlDuration={mlDuration}
             advancedEnabled={advancedEnabled}
             advancedReady={Boolean(analysis)}
-            description={description}
             loading={loading || applyingMidi}
             primaryActionLabel={
               mode === 'baseline' && advancedEnabled
@@ -417,14 +401,12 @@ function App() {
                 setChannelOverrides({});
               }
             }}
-            onMlPromptModeChange={setMlPromptMode}
             onMlDurationChange={setMlDuration}
             onSoundfontChange={nextSoundfont => {
               setSoundfont(nextSoundfont);
               setAnalysis(null);
               setChannelOverrides({});
             }}
-            onDescriptionChange={setDescription}
             onAdvancedToggle={value => {
               setAdvancedEnabled(value);
               if (!value) {
@@ -465,18 +447,11 @@ function App() {
           ) : result?.method === 'musicgen_ml' || result?.metadata?.mode === 'ml' ? (
             <div className="remapped-visualizer-placeholder remapped-visualizer-placeholder--ml">
               <span className="eyebrow">Generated output</span>
-              <h2>{result.prompt_mode === 'audio' ? 'Generated audio · MIDI-conditioned' : 'Generated audio'}</h2>
-              {result.prompt_mode === 'audio' ? (
+              <h2>MIDI-conditioned generated audio</h2>
                 <p>
-                  The uploaded MIDI was rendered and used as an audio conditioning prompt.
+                  The uploaded MIDI was remapped and rendered to MP3 for audio conditioning.
                   MusicGen generated new audio, but did not produce a MIDI channel map.
                 </p>
-              ) : (
-                <p>
-                  MusicGen generated audio from the text prompt. This output is audio-only and
-                  does not include a remapped MIDI channel map.
-                </p>
-              )}
               <p className="hint">MIDI visualization is unavailable for MusicGen output.</p>
             </div>
           ) : result ? (
