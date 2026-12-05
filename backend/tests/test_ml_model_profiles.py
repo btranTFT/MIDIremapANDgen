@@ -51,6 +51,22 @@ def test_changing_checkpoint_path_creates_new_engine(monkeypatch, tmp_path):
     assert first is not second
 
 
+def test_changing_execution_device_creates_new_engine(monkeypatch):
+    device = ["cpu"]
+    monkeypatch.setattr(ml_inference, "get_checkpoint_path", lambda soundfont: None)
+    monkeypatch.setattr(ml_inference, "get_model_config", lambda conditioning: {
+        "model_name": "mock/melody", "device": device[0],
+    })
+    monkeypatch.setattr(ml_inference, "MusicGenInference", lambda soundfont, conditioning: _FakeEngine(soundfont, conditioning))
+    monkeypatch.setattr(ml_inference, "_inference_instances", {})
+
+    cpu_engine = ml_inference.get_inference_engine("nds")
+    device[0] = "cuda:0"
+    cuda_engine = ml_inference.get_inference_engine("nds")
+
+    assert cpu_engine is not cuda_engine
+
+
 def test_base_model_engine_is_shared_when_no_checkpoint_exists(monkeypatch):
     monkeypatch.setattr(ml_inference, "get_checkpoint_path", lambda soundfont: None)
     monkeypatch.setattr(ml_inference, "MusicGenInference", lambda soundfont, conditioning: _FakeEngine(soundfont, conditioning))
@@ -69,6 +85,77 @@ class _FakeEngine:
         self.conditioning_type = conditioning_type
 
 
+def _cuda_generation_engine(monkeypatch, tmp_path, generate_handler):
+    autocast_dtypes = []
+    generation_calls = []
+    cache_clears = []
+
+    class Tensor:
+        def __init__(self, value, device="cpu", dtype="float32"):
+            self.value = np.asarray(value)
+            self.shape = self.value.shape
+            self.device = device
+            self.dtype = dtype
+
+        def unsqueeze(self, axis):
+            return Tensor(np.expand_dims(self.value, axis), self.device, self.dtype)
+
+        def to(self, device):
+            return Tensor(self.value, device, self.dtype)
+
+        def cpu(self):
+            return Tensor(self.value, "cpu", self.dtype)
+
+        def numpy(self):
+            return self.value
+
+        def __getitem__(self, key):
+            return Tensor(self.value[key], self.device, self.dtype)
+
+    class MelodyModel:
+        sample_rate = 4
+        max_duration = 30
+        lm = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device="cuda:0")]))
+
+        def set_generation_params(self, **kwargs):
+            assert kwargs["duration"] == 12
+
+        def generate_with_chroma(self, **kwargs):
+            generation_calls.append(kwargs)
+            return generate_handler(len(generation_calls), kwargs, Tensor)
+
+    def autocast(device_type, dtype):
+        autocast_dtypes.append(dtype)
+        return nullcontext()
+
+    fake_torch = SimpleNamespace(
+        from_numpy=Tensor,
+        inference_mode=nullcontext,
+        autocast=autocast,
+        float32="float32",
+        bfloat16="bfloat16",
+        float16="float16",
+        cuda=SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True),
+        nn=SimpleNamespace(functional=SimpleNamespace(
+            pad=lambda tensor, padding: Tensor(
+                np.pad(tensor.value, ((0, 0), (0, padding[1]))), tensor.device, tensor.dtype
+            ),
+        )),
+    )
+    monkeypatch.setattr(ml_inference, "torch", fake_torch)
+    monkeypatch.setattr(ml_inference, "release_cuda_cache", lambda device: cache_clears.append(device))
+    monkeypatch.setattr(ml_inference.sf, "write", lambda *args: None)
+    engine = object.__new__(ml_inference.MusicGenInference)
+    engine.soundfont_id = "nds"
+    engine.device = "cuda:0"
+    engine.actual_device = None
+    engine.model = MelodyModel()
+    engine.config = {"top_k": 250, "top_p": 0.0, "temperature": 1.0}
+    decoded_prompt = ml_inference.DecodedAudioPrompt(np.zeros((48, 1), dtype=np.float32), 4, 12.0)
+    output_path = tmp_path / "generated.wav"
+    return engine, decoded_prompt, output_path, autocast_dtypes, generation_calls, cache_clears
+
+
 def test_default_melody_model(monkeypatch):
     monkeypatch.delenv("MUSICGEN_MELODY_MODEL_NAME", raising=False)
     monkeypatch.setenv("MUSICGEN_MODEL_NAME", "facebook/musicgen-small")
@@ -85,6 +172,18 @@ def test_small_model_cannot_be_selected_as_melody_override(monkeypatch):
     monkeypatch.setenv("MUSICGEN_MELODY_MODEL_NAME", "facebook/musicgen-small")
     with pytest.raises(ValueError, match="audio-conditioned"):
         get_model_config()
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [(None, "fp16"), ("fp16", "fp16"), ("bf16", "bf16"), ("none", "none"), ("auto", "fp16")],
+)
+def test_autocast_setting_defaults_invalid_values_to_fp16(monkeypatch, configured, expected):
+    if configured is None:
+        monkeypatch.delenv("MUSICGEN_AUTOCAST_DTYPE", raising=False)
+    else:
+        monkeypatch.setenv("MUSICGEN_AUTOCAST_DTYPE", configured)
+    assert ml_inference.get_requested_autocast_dtype() == expected
 
 
 def test_other_conditioning_types_are_rejected():
@@ -125,6 +224,13 @@ def test_model_loading_retries_after_failure_and_reuses_success(monkeypatch):
 
 @pytest.mark.parametrize("duration", [12, 45])
 def test_audio_inference_uses_chroma_only(monkeypatch, tmp_path, duration):
+    expected_stride = 18.0
+    if duration > 30:
+        monkeypatch.setenv("MUSICGEN_EXTEND_STRIDE", "24")
+        expected_stride = 24.0
+    else:
+        monkeypatch.delenv("MUSICGEN_EXTEND_STRIDE", raising=False)
+
     class Tensor:
         def __init__(self, value):
             self.value = np.asarray(value)
@@ -153,7 +259,7 @@ def test_audio_inference_uses_chroma_only(monkeypatch, tmp_path, duration):
 
         def set_generation_params(self, **kwargs):
             assert kwargs["duration"] == duration
-            assert kwargs["extend_stride"] == 18
+            assert kwargs["extend_stride"] == expected_stride
 
         def generate_with_chroma(self, **kwargs):
             calls.append(kwargs)
@@ -182,13 +288,167 @@ def test_audio_inference_uses_chroma_only(monkeypatch, tmp_path, duration):
     assert result.conditioning_duration_seconds == duration
     assert result.generated_duration_seconds == duration
     assert result.generation_strategy == ("extended" if duration > 30 else "standard")
-    assert result.extend_stride == 18
+    assert result.extend_stride == expected_stride
     assert decoded == [(tmp_path / "prompt.mp3", tmp_path / "prompt_decoded.wav")]
     assert len(calls) == 1
     assert calls[0]["melody_wavs"].shape == (1, 1, duration * 4)
     assert calls[0]["melody_sample_rate"] == 4
     assert calls[0]["descriptions"] == [None]
     assert written == [(str(output), (duration * 4, 1), 4)]
+
+
+def test_cuda_inference_uses_autocast_and_only_transfers_waveforms_once(monkeypatch, tmp_path):
+    monkeypatch.delenv("MUSICGEN_AUTOCAST_DTYPE", raising=False)
+    transfers = []
+    output_cpu_transfers = []
+    contexts = []
+    autocast_calls = []
+
+    class Tensor:
+        def __init__(self, value, device="cpu", dtype="float32"):
+            self.value = np.asarray(value)
+            self.shape = self.value.shape
+            self.device = device
+            self.dtype = dtype
+
+        def unsqueeze(self, axis):
+            return Tensor(np.expand_dims(self.value, axis), self.device, self.dtype)
+
+        def to(self, device):
+            transfers.append(device)
+            return Tensor(self.value, device, self.dtype)
+
+        def cpu(self):
+            output_cpu_transfers.append(self.device)
+            return Tensor(self.value, "cpu", self.dtype)
+
+        def numpy(self):
+            return self.value
+
+        def __getitem__(self, key):
+            return Tensor(self.value[key], self.device, self.dtype)
+
+    class MelodyModel:
+        sample_rate = 4
+        max_duration = 30
+        lm = SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device="cuda:0")]))
+
+        def set_generation_params(self, **kwargs):
+            assert kwargs["duration"] == 12
+
+        def generate_with_chroma(self, **kwargs):
+            assert kwargs["melody_wavs"].device == "cuda:0"
+            return [Tensor(np.zeros((1, 48)), "cuda:0")]
+
+    def inference_mode():
+        contexts.append("inference")
+        return nullcontext()
+
+    def autocast(device_type, dtype):
+        autocast_calls.append((device_type, dtype))
+        return nullcontext()
+
+    fake_torch = SimpleNamespace(
+        from_numpy=Tensor,
+        inference_mode=inference_mode,
+        autocast=autocast,
+        float32="float32",
+        bfloat16="bfloat16",
+        float16="float16",
+        cuda=SimpleNamespace(is_available=lambda: True, is_bf16_supported=lambda: True),
+        nn=SimpleNamespace(functional=SimpleNamespace(
+            pad=lambda tensor, padding: Tensor(np.pad(tensor.value, ((0, 0), (0, padding[1]))), tensor.device, tensor.dtype),
+        )),
+    )
+    monkeypatch.setattr(ml_inference, "torch", fake_torch)
+    monkeypatch.setattr(ml_inference.sf, "write", lambda *args: None)
+    monkeypatch.delenv("MUSICGEN_EXTEND_STRIDE", raising=False)
+    engine = object.__new__(ml_inference.MusicGenInference)
+    engine.soundfont_id = "nds"
+    engine.device = "cuda:0"
+    engine.actual_device = None
+    engine.model = MelodyModel()
+    engine.config = {"top_k": 250, "top_p": 0.0, "temperature": 1.0}
+
+    result = engine.generate_from_audio(
+        tmp_path / "prompt.mp3",
+        tmp_path / "generated.wav",
+        decoded_prompt=ml_inference.DecodedAudioPrompt(np.zeros((48, 1), dtype=np.float32), 4, 12.0),
+    )
+
+    assert result.generated_duration_seconds == 12
+    assert transfers == ["cuda:0"]
+    assert output_cpu_transfers == ["cuda:0"]
+    assert contexts == ["inference"]
+    assert autocast_calls == [("cuda", "float16")]
+    assert result.requested_autocast_dtype == "fp16"
+    assert result.actual_autocast_dtype == "fp16"
+    assert result.autocast_fallback_used is False
+
+
+def test_cuda_guards_reject_cpu_model_or_waveform(monkeypatch):
+    monkeypatch.setattr(ml_inference, "torch", SimpleNamespace(
+        cuda=SimpleNamespace(is_available=lambda: True),
+    ))
+    engine = object.__new__(ml_inference.MusicGenInference)
+    engine.device = "cuda:0"
+    cpu_model = SimpleNamespace(lm=SimpleNamespace(parameters=lambda: iter([SimpleNamespace(device="cpu")])))
+
+    with pytest.raises(RuntimeError, match="model weights are on cpu"):
+        engine._verify_model_device(cpu_model)
+    with pytest.raises(RuntimeError, match="is not on CUDA"):
+        engine._verify_cuda_tensor(SimpleNamespace(device="cpu"), "MusicGen output")
+
+
+def test_explicit_bf16_kernel_failure_retries_once_with_fp16(monkeypatch, tmp_path):
+    def generate_handler(call_number, kwargs, tensor_type):
+        if call_number == 1:
+            raise RuntimeError("_thnn_fused_lstm_cell_cuda not implemented for 'BFloat16'")
+        return [tensor_type(np.zeros((1, 48)), "cuda:0")]
+
+    monkeypatch.setenv("MUSICGEN_AUTOCAST_DTYPE", "bf16")
+    engine, decoded_prompt, output_path, autocast_dtypes, calls, cache_clears = _cuda_generation_engine(
+        monkeypatch, tmp_path, generate_handler
+    )
+
+    result = engine.generate_from_audio(
+        tmp_path / "prompt.mp3", output_path, decoded_prompt=decoded_prompt
+    )
+
+    assert len(calls) == 2
+    assert autocast_dtypes == ["bfloat16", "float16"]
+    assert cache_clears == ["cuda:0"]
+    assert result.requested_autocast_dtype == "bf16"
+    assert result.actual_autocast_dtype == "fp16"
+    assert result.autocast_fallback_used is True
+
+
+@pytest.mark.parametrize(
+    "error_message",
+    [
+        "unrelated MusicGen runtime failure",
+        "BFloat16 is unsupported by this CPU operator",
+        "CUDA out of memory while allocating a BFloat16 tensor",
+    ],
+)
+def test_explicit_bf16_does_not_retry_unrelated_or_oom_errors(monkeypatch, tmp_path, error_message):
+    def generate_handler(call_number, kwargs, tensor_type):
+        raise RuntimeError(error_message)
+
+    monkeypatch.setenv("MUSICGEN_AUTOCAST_DTYPE", "bf16")
+    engine, decoded_prompt, output_path, autocast_dtypes, calls, cache_clears = _cuda_generation_engine(
+        monkeypatch, tmp_path, generate_handler
+    )
+
+    with pytest.raises(RuntimeError) as raised:
+        engine.generate_from_audio(
+            tmp_path / "prompt.mp3", output_path, decoded_prompt=decoded_prompt
+        )
+
+    assert str(raised.value) == error_message
+    assert len(calls) == 1
+    assert autocast_dtypes == ["bfloat16"]
+    assert cache_clears == []
 
 
 def test_full_length_generated_wav_matches_decoded_conditioning(monkeypatch, tmp_path):

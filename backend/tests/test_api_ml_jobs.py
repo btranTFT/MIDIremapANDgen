@@ -4,6 +4,7 @@ import os
 import threading
 import time
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
@@ -18,6 +19,9 @@ def ml_client(monkeypatch, tmp_path, minimal_midi_path):
     monkeypatch.setattr(api_ml, "_job_tasks", set())
     monkeypatch.setattr(api_ml, "get_ml_diagnostics", lambda *args: {"ml_available": True})
     monkeypatch.setattr(api_ml, "get_checkpoint_path", lambda soundfont: None)
+    monkeypatch.setattr(api_ml, "decode_audio_prompt", lambda path: ml_inference.DecodedAudioPrompt(
+        np.zeros((1, 1), dtype=np.float32), 32000, 1 / 32000
+    ))
     monkeypatch.setattr(api_ml, "get_tool_versions", lambda: {})
     monkeypatch.setattr(api_ml, "get_device_diagnostics", lambda device: {
         "selected_device": device, "cuda_available": False,
@@ -56,12 +60,14 @@ class FakeInference:
     def generate_from_text(self, *args, **kwargs):
         pytest.fail("ML requests must never invoke text generation")
 
-    def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
+    def generate_from_audio(self, prompt_path, output_path, on_decoded=None, decoded_prompt=None):
         assert prompt_path.exists()
         if on_decoded:
             on_decoded()
         output_path.write_bytes(b"mock wav")
-        return ml_inference.AudioGenerationResult(output_path, 45.0, 45.0, "extended", 18.0)
+        return ml_inference.AudioGenerationResult(
+            output_path, 45.0, 45.0, "extended", 18.0, "fp16", "none", False
+        )
 
 
 def wait_for_job(client, job_id, statuses=("complete", "failed")):
@@ -97,6 +103,10 @@ def test_submission_saves_upload_and_job_completes(ml_client, monkeypatch, tmp_p
     submitted = response.json()
     assert submitted["job_id"]
     assert submitted["status"] == "queued"
+    assert submitted["stage"] == submitted["current_stage"] == "queued"
+    assert submitted["current_message"] == submitted["message"] == "Queued for generation"
+    assert submitted["created_at"]
+    assert submitted["queue_position"] is None
     assert list(tmp_path.glob("*/input.mid"))[0].read_bytes() == minimal_midi_path.read_bytes()
     job = wait_for_job(ml_client, submitted["job_id"])
     assert job["status"] == "complete"
@@ -114,9 +124,30 @@ def test_submission_saves_upload_and_job_completes(ml_client, monkeypatch, tmp_p
     assert set(timings) == {
         "upload_validation", "queue_wait", "generation_lock_wait", "model_loading",
         "baseline_remapping", "midi_prompt_rendering", "conditioning_decode", "musicgen_generation", "audio_encoding", "total_job",
+        "mp3_decode_seconds", "conditioning_prepare_seconds", "baseline_remap_seconds",
+        "conditioning_render_seconds", "generation_lock_wait_seconds", "model_load_seconds",
+        "musicgen_generation_seconds", "audio_encoding_seconds", "total_job_seconds", "realtime_factor",
     }
     assert all(value >= 0 for value in timings.values())
     assert timings["total_job"] >= timings["musicgen_generation"]
+    assert job["result"]["generation_lock_wait_seconds"] == timings["generation_lock_wait"]
+    assert metadata["generation_lock_wait_seconds"] == timings["generation_lock_wait"]
+    assert timings["baseline_remap_seconds"] == timings["baseline_remapping"]
+    assert timings["conditioning_render_seconds"] == timings["midi_prompt_rendering"]
+    assert timings["mp3_decode_seconds"] == timings["conditioning_decode"]
+    assert timings["model_load_seconds"] == timings["model_loading"]
+    assert timings["musicgen_generation_seconds"] == timings["musicgen_generation"]
+    assert timings["audio_encoding_seconds"] == timings["audio_encoding"]
+    assert timings["total_job_seconds"] == timings["total_job"]
+    assert timings["realtime_factor"] == timings["musicgen_generation_seconds"] / 45.0
+    assert job["result"]["execution_device"] == metadata["execution_device"] == "cpu"
+    assert metadata["requested_autocast_dtype"] == "fp16"
+    assert metadata["actual_autocast_dtype"] == "none"
+    assert metadata["autocast_fallback_used"] is False
+    assert any(
+        event["message"].startswith("Generation lock acquired after ")
+        for event in job["result"]["logs"]
+    )
     assert metadata["gpu_diagnostics"]["selected_device"] == "cpu"
     assert metadata["gpu_diagnostics"]["allocated_memory_before_bytes"] is None
     metadata_file = tmp_path / job["result"]["request_id"] / "metadata.json"
@@ -206,6 +237,31 @@ def test_fallback_warning_is_recorded_in_result(ml_client, monkeypatch, tmp_path
     assert any(log["level"] == "warn" and log["message"] == inference.checkpoint_warning for log in result["logs"])
 
 
+def test_autocast_fallback_is_recorded_in_result_provenance_and_logs(ml_client, monkeypatch):
+    class AutocastFallbackInference(FakeInference):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None, decoded_prompt=None):
+            if on_decoded:
+                on_decoded()
+            output_path.write_bytes(b"mock wav")
+            return ml_inference.AudioGenerationResult(
+                output_path, 45.0, 45.0, "extended", 18.0, "bf16", "fp16", True
+            )
+
+    monkeypatch.setattr(
+        api_ml, "get_inference_engine", lambda *args, **kwargs: AutocastFallbackInference()
+    )
+    result = ml_client.post("/api/remaster_ml").json()
+
+    assert result["requested_autocast_dtype"] == "bf16"
+    assert result["actual_autocast_dtype"] == "fp16"
+    assert result["autocast_fallback_used"] is True
+    assert result["metadata"]["actual_autocast_dtype"] == "fp16"
+    assert any(
+        event["level"] == "warn" and "retried once using FP16 autocast" in event["message"]
+        for event in result["logs"]
+    )
+
+
 def test_ml_health_accepts_soundfont(ml_client, monkeypatch):
     monkeypatch.setattr(api_ml, "get_ml_diagnostics", lambda soundfont="snes": {
         "ml_available": True, "soundfont": soundfont,
@@ -248,7 +304,7 @@ def test_ml_available_styles_excludes_removed_soundfont(monkeypatch):
 
 def test_failed_job_retains_error_and_cleans_workspace(ml_client, monkeypatch, tmp_path):
     class FailingInference(FakeInference):
-        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None, decoded_prompt=None):
             raise RuntimeError("mock generation failed")
 
     monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: FailingInference())
@@ -263,11 +319,21 @@ def test_failed_job_retains_error_and_cleans_workspace(ml_client, monkeypatch, t
 def test_jobs_serialize_model_generation(ml_client, monkeypatch, minimal_midi_path):
     first_entered = threading.Event()
     release_first = threading.Event()
+    second_loading = threading.Event()
+    release_second_loading = threading.Event()
     second_entered = threading.Event()
     calls = []
 
     class BlockingInference(FakeInference):
-        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
+        def __init__(self, is_second=False):
+            self.is_second = is_second
+
+        def load_model(self):
+            if self.is_second:
+                second_loading.set()
+                assert release_second_loading.wait(5)
+
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None, decoded_prompt=None):
             calls.append(prompt_path.stem.rsplit("_", 1)[-1])
             if prompt_path.stem.endswith("_first"):
                 first_entered.set()
@@ -276,24 +342,93 @@ def test_jobs_serialize_model_generation(ml_client, monkeypatch, minimal_midi_pa
                 second_entered.set()
             return super().generate_from_audio(prompt_path, output_path, on_decoded)
 
-    monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: BlockingInference())
+    inference_count = [0]
+
+    def create_inference(*args, **kwargs):
+        inference_count[0] += 1
+        return BlockingInference(is_second=inference_count[0] == 2)
+
+    monkeypatch.setattr(api_ml, "get_inference_engine", create_inference)
     first = ml_client.post("/api/remaster_ml/jobs", files={"file": ("first.mid", minimal_midi_path.read_bytes(), "audio/midi")}).json()["job_id"]
+    second = None
     try:
         assert first_entered.wait(5)
         second = ml_client.post("/api/remaster_ml/jobs", files={"file": ("second.mid", minimal_midi_path.read_bytes(), "audio/midi")}).json()["job_id"]
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
             waiting = ml_client.get(f"/api/remaster_ml/jobs/{second}").json()
-            if waiting["stage"] == "loading_model":
+            if waiting["stage"] == "waiting_for_generation_lock":
                 break
             time.sleep(0.01)
-        assert waiting["stage"] == "loading_model"
+        assert waiting["stage"] == "waiting_for_generation_lock"
+        assert waiting["current_stage"] == "waiting_for_generation_lock"
+        assert waiting["queue_position"] == 2
+        assert waiting["active_generation_job_id"] == first
+        assert waiting["generation_lock_wait_seconds"] > 0
+        assert waiting["created_at"]
+        assert first in waiting["current_message"]
         assert not second_entered.is_set()
+        release_first.set()
+        assert wait_for_job(ml_client, first)["status"] == "complete"
+        assert second_loading.wait(5)
+        active = ml_client.get(f"/api/remaster_ml/jobs/{second}").json()
+        assert active["stage"] == "loading_model"
+        assert active["progress"] == 30
+        assert active["queue_position"] is None
+    finally:
+        release_first.set()
+        release_second_loading.set()
+    assert second is not None
+    assert wait_for_job(ml_client, first)["status"] == "complete"
+    assert wait_for_job(ml_client, second)["status"] == "complete"
+    assert calls == ["first", "second"]
+
+
+def test_mp3_decode_is_once_per_job_and_outside_generation_lock(ml_client, monkeypatch, minimal_midi_path):
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_decode_finished = threading.Event()
+    second_entered = threading.Event()
+    decoded_paths = []
+
+    def decode_prompt(path):
+        decoded_paths.append(path.name)
+        if path.stem.endswith("_second"):
+            second_decode_finished.set()
+        return ml_inference.DecodedAudioPrompt(np.zeros((1, 1), dtype=np.float32), 32000, 1 / 32000)
+
+    class BlockingInference(FakeInference):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None, decoded_prompt=None):
+            if prompt_path.stem.endswith("_first"):
+                first_entered.set()
+                assert release_first.wait(5)
+            else:
+                second_entered.set()
+            return super().generate_from_audio(prompt_path, output_path, on_decoded, decoded_prompt)
+
+    monkeypatch.setattr(api_ml, "decode_audio_prompt", decode_prompt)
+    monkeypatch.setattr(api_ml, "get_inference_engine", lambda *args, **kwargs: BlockingInference())
+    first = ml_client.post(
+        "/api/remaster_ml/jobs",
+        files={"file": ("first.mid", minimal_midi_path.read_bytes(), "audio/midi")},
+    ).json()["job_id"]
+    try:
+        assert first_entered.wait(5)
+        second = ml_client.post(
+            "/api/remaster_ml/jobs",
+            files={"file": ("second.mid", minimal_midi_path.read_bytes(), "audio/midi")},
+        ).json()["job_id"]
+        assert second_decode_finished.wait(5)
+        waiting = ml_client.get(f"/api/remaster_ml/jobs/{second}").json()
+        assert waiting["stage"] == "waiting_for_generation_lock"
+        assert waiting["active_generation_job_id"] == first
+        assert not second_entered.is_set()
+        assert decoded_paths.count("SNESremap_first.mp3") == 1
+        assert decoded_paths.count("SNESremap_second.mp3") == 1
     finally:
         release_first.set()
     assert wait_for_job(ml_client, first)["status"] == "complete"
     assert wait_for_job(ml_client, second)["status"] == "complete"
-    assert calls == ["first", "second"]
 
 
 def test_synchronous_endpoint_still_returns_result(ml_client, monkeypatch):
@@ -323,7 +458,7 @@ def test_remapped_mp3_is_musicgen_conditioning(ml_client, monkeypatch, endpoint)
     class VerifyInference(FakeInference):
         model_name = "facebook/musicgen-melody"
 
-        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None, decoded_prompt=None):
             calls.append(("generate", prompt_path.name))
             assert prompt_path.read_bytes() == b"remapped mp3"
             return super().generate_from_audio(prompt_path, output_path, on_decoded)
@@ -352,12 +487,27 @@ def test_remapped_mp3_is_musicgen_conditioning(ml_client, monkeypatch, endpoint)
     assert ml_client.get(result["conditioning_midi_url"]).status_code == 200
     assert ml_client.get(result["conditioning_audio_url"]).content == b"remapped mp3"
     messages = [event["message"] for event in result["logs"]]
-    assert messages[-7:] == [
-        "MIDI remapped to SoundFont", "Remapped MIDI rendered to WAV",
-        "Remapped MP3 created", "Remapped MP3 decoded for MusicGen",
-        "MusicGen Melody generation started", "MusicGen audio generated",
+    lock_wait_log = next(
+        message for message in messages
+        if message.startswith("Generation lock acquired after ") and message.endswith(" seconds")
+    )
+    decode_log = next(
+        message for message in messages
+        if message.startswith("Remapped MP3 decoded in ") and message.endswith(" seconds")
+    )
+    ordered_events = [
+        "MIDI remapped to SoundFont",
+        "Remapped MIDI rendered to WAV",
+        "Remapped MP3 created",
+        decode_log,
+        lock_wait_log,
+        "MusicGen Melody generation started",
+        "MusicGen audio generated",
         "Final ML MP3 created",
     ]
+    assert [messages.index(event) for event in ordered_events] == sorted(
+        messages.index(event) for event in ordered_events
+    )
 
 
 def test_conditioning_downloads_support_non_ascii_input_names(ml_client, monkeypatch, minimal_midi_path):
@@ -451,7 +601,7 @@ def test_failed_generation_releases_lock_and_cuda_cache(ml_client, monkeypatch, 
         device = "cuda:0"
         calls = 0
 
-        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None, decoded_prompt=None):
             self.calls += 1
             if self.calls == 1:
                 output_path.write_bytes(b"partial")
@@ -497,7 +647,7 @@ def test_cleanup_preserves_active_long_running_job(ml_client, monkeypatch, tmp_p
     release = threading.Event()
 
     class BlockingInference(FakeInference):
-        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None, decoded_prompt=None):
             entered.set()
             assert release.wait(5)
             return super().generate_from_audio(prompt_path, output_path, on_decoded)
@@ -541,7 +691,7 @@ def test_cuda_memory_samples_are_in_result_metadata(ml_client, monkeypatch):
     }
 
 
-@pytest.mark.parametrize("blocked_stage", ["remapping", "rendering_prompt", "conditioning", "generating", "encoding"])
+@pytest.mark.parametrize("blocked_stage", ["remapping", "rendering_conditioning", "conditioning", "generating", "encoding"])
 def test_expensive_worker_stages_do_not_block_polling(ml_client, monkeypatch, tmp_path, minimal_midi_path, blocked_stage):
     entered = threading.Event()
     release = threading.Event()
@@ -552,7 +702,7 @@ def test_expensive_worker_stages_do_not_block_polling(ml_client, monkeypatch, tm
             assert release.wait(5)
 
     class BlockingInference(FakeInference):
-        def generate_from_audio(self, prompt_path, output_path, on_decoded=None):
+        def generate_from_audio(self, prompt_path, output_path, on_decoded=None, decoded_prompt=None):
             block("conditioning")
             if on_decoded:
                 on_decoded()
@@ -566,7 +716,7 @@ def test_expensive_worker_stages_do_not_block_polling(ml_client, monkeypatch, tm
         return original_remap(*args, **kwargs)
 
     def render(input_path, *args):
-        block("rendering_prompt")
+        block("rendering_conditioning")
         output = input_path.with_suffix(".mp3")
         output.write_bytes(b"mock prompt")
         return output

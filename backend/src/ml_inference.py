@@ -1,6 +1,7 @@
 """ML inference module for MusicGen-based audio generation."""
 
 import os
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -90,8 +91,9 @@ def get_ml_diagnostics(soundfont_id: str = "snes") -> dict:
     checkpoint_path = get_checkpoint_path(soundfont_id)
     checkpoint_available = checkpoint_path is not None
     matching_engines = [
-        engine for key, engine in tuple(_inference_instances.items())
-        if len(key) == 4 and key[2] == soundfont_id
+        engine for engine in tuple(_inference_instances.values())
+        if getattr(engine, "soundfont_id", None) == soundfont_id
+        and getattr(engine, "checkpoint_path", None) == checkpoint_path
     ]
     checkpoint_loaded = any(
         getattr(engine, "checkpoint_loaded", False)
@@ -220,6 +222,64 @@ class AudioGenerationResult:
     generated_duration_seconds: float
     generation_strategy: str
     extend_stride: float
+    requested_autocast_dtype: str
+    actual_autocast_dtype: str
+    autocast_fallback_used: bool
+
+
+@dataclass(frozen=True)
+class DecodedAudioPrompt:
+    samples: np.ndarray
+    sample_rate: int
+    duration_seconds: float
+
+
+def decode_audio_prompt(audio_prompt_path: Path) -> DecodedAudioPrompt:
+    """Decode the conditioning MP3 once and return CPU waveform data for inference."""
+    decoded_path = audio_prompt_path.with_name(audio_prompt_path.stem + "_decoded.wav")
+    decode_mp3_to_wav(audio_prompt_path, decoded_path)
+    try:
+        audio_np, sample_rate = sf.read(str(decoded_path), dtype="float32", always_2d=True)
+    except (RuntimeError, ValueError, OSError) as exc:
+        raise ConditioningDecodeError(f"Cannot read decoded remapped MP3 audio: {exc}") from exc
+    if not len(audio_np) or sample_rate <= 0:
+        raise ConditioningDecodeError("Cannot decode remapped MP3: decoded audio is empty.")
+    return DecodedAudioPrompt(
+        samples=audio_np,
+        sample_rate=int(sample_rate),
+        duration_seconds=len(audio_np) / sample_rate,
+    )
+
+
+def get_extend_stride(max_duration: float) -> float:
+    """Return the configured continuation stride, capped to the model's safe range."""
+    try:
+        configured_stride = float(os.getenv("MUSICGEN_EXTEND_STRIDE", "18"))
+    except ValueError as exc:
+        raise ValueError("MUSICGEN_EXTEND_STRIDE must be a positive number of seconds.") from exc
+    if not np.isfinite(configured_stride) or configured_stride <= 0:
+        raise ValueError("MUSICGEN_EXTEND_STRIDE must be a positive number of seconds.")
+    return min(configured_stride, max_duration * 0.9)
+
+
+def get_requested_autocast_dtype() -> str:
+    configured = os.getenv("MUSICGEN_AUTOCAST_DTYPE", "fp16").strip().lower()
+    return configured if configured in {"fp16", "bf16", "none"} else "fp16"
+
+
+def _is_cuda_out_of_memory_error(error: RuntimeError) -> bool:
+    message = str(error).lower()
+    return "out of memory" in message or "cuda oom" in message
+
+
+def _is_bf16_cuda_kernel_error(error: RuntimeError) -> bool:
+    message = str(error).lower()
+    has_bf16 = "bfloat16" in message or "bf16" in message
+    has_cuda_kernel_failure = any(
+        marker in message
+        for marker in ("cuda", "kernel", "_thnn_")
+    )
+    return has_bf16 and has_cuda_kernel_failure and not _is_cuda_out_of_memory_error(error)
 
 
 def _validate_checkpoint(state_dict, model_state, model_name: str) -> None:
@@ -266,12 +326,50 @@ class MusicGenInference:
         self.config = get_model_config(conditioning_type)
         self.model_name = self.config["model_name"]
         self.device = self.config["device"]
+        self.actual_device: Optional[str] = None
+
+    def _verify_model_device(self, model) -> str:
+        if not str(self.device).startswith("cuda"):
+            return str(self.device)
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"MusicGen is configured for {self.device}, but CUDA is unavailable.")
+        try:
+            model_module = getattr(model, "lm", model)
+            actual_device = str(next(model_module.parameters()).device)
+        except (AttributeError, StopIteration, TypeError) as exc:
+            raise RuntimeError("Cannot verify the MusicGen model's CUDA device.") from exc
+        if not actual_device.startswith("cuda"):
+            raise RuntimeError(
+                f"MusicGen was configured for {self.device}, but model weights are on {actual_device}."
+            )
+        requested_device = str(self.device)
+        if requested_device.startswith("cuda:") and actual_device != requested_device:
+            raise RuntimeError(
+                f"MusicGen was configured for {requested_device}, but model weights are on {actual_device}."
+            )
+        return actual_device
+
+    def _verify_cuda_tensor(self, tensor, label: str) -> None:
+        if not str(self.device).startswith("cuda"):
+            return
+        tensor_device = getattr(tensor, "device", None)
+        if tensor_device is None or not str(tensor_device).startswith("cuda"):
+            raise RuntimeError(f"{label} is not on CUDA while MusicGen is configured for {self.device}.")
+
+    def _autocast_context(self, dtype_name: str):
+        if not str(self.device).startswith("cuda") or dtype_name == "none":
+            return nullcontext()
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"MusicGen is configured for {self.device}, but CUDA is unavailable.")
+        dtype = torch.float16 if dtype_name == "fp16" else torch.bfloat16
+        return torch.autocast(device_type="cuda", dtype=dtype)
     
     def load_model(self):
         """Load the base MusicGen model and apply fine-tuned checkpoint for the soundfont."""
         if self.model is not None:
             if self.checkpoint_warning and os.getenv("MUSICGEN_ALLOW_BASE_FALLBACK", "false").strip().lower() != "true":
                 raise CheckpointIncompatibleError(self.checkpoint_warning)
+            self.actual_device = self._verify_model_device(self.model)
             return  # Already loaded
 
         self.checkpoint_warning = None
@@ -284,6 +382,7 @@ class MusicGenInference:
         
         # Load base pretrained model
         model = MusicGen.get_pretrained(self.model_name, device=self.device)
+        actual_device = self._verify_model_device(model)
         checkpoint_loaded = False
         
         # Fine-tuned checkpoints are optional.
@@ -324,6 +423,7 @@ class MusicGenInference:
             temperature=self.config["temperature"],
         )
         self.model = model
+        self.actual_device = actual_device
         self.checkpoint_loaded = checkpoint_loaded
         self.checkpoint_path = checkpoint_path
         self.fallback_to_base = not checkpoint_loaded
@@ -335,6 +435,7 @@ class MusicGenInference:
         audio_prompt_path: Path,
         output_path: Path,
         on_decoded: Optional[Callable[[], None]] = None,
+        decoded_prompt: Optional[DecodedAudioPrompt] = None,
     ) -> AudioGenerationResult:
         """
         Generate audio conditioned on an audio prompt (melody).
@@ -348,46 +449,44 @@ class MusicGenInference:
         """
         if self.model is None:
             self.load_model()
+        self.actual_device = self._verify_model_device(self.model)
         
         print(f"[ML] Generating audio conditioned on {audio_prompt_path.name}")
         
         from math import gcd
         from scipy.signal import resample_poly
 
-        decoded_path = audio_prompt_path.with_name(audio_prompt_path.stem + "_decoded.wav")
-        decode_mp3_to_wav(audio_prompt_path, decoded_path)
-        try:
-            audio_np, sr = sf.read(str(decoded_path), dtype="float32", always_2d=True)
-        except (RuntimeError, ValueError, OSError) as exc:
-            raise ConditioningDecodeError(f"Cannot read decoded remapped MP3 audio: {exc}") from exc
-        if not len(audio_np) or sr <= 0:
-            raise ConditioningDecodeError("Cannot decode remapped MP3: decoded audio is empty.")
-        duration_s = len(audio_np) / sr
-        if on_decoded:
-            on_decoded()
-        # soundfile returns [samples, channels] -- transpose to [channels, samples]
-        melody = torch.from_numpy(audio_np.T)
+        if decoded_prompt is None:
+            decoded_prompt = decode_audio_prompt(audio_prompt_path)
+        audio_np = decoded_prompt.samples
+        sr = decoded_prompt.sample_rate
+        duration_s = decoded_prompt.duration_seconds
 
         # Resample to model's expected sample rate if needed
         model_sr = self.model.sample_rate
         if sr != model_sr:
             g = gcd(int(sr), int(model_sr))
-            melody_np = melody.numpy()
+            channels_first = audio_np.T
             melody_np = np.stack([
-                resample_poly(ch, int(model_sr) // g, int(sr) // g)
-                for ch in melody_np
+                resample_poly(channel, int(model_sr) // g, int(sr) // g)
+                for channel in channels_first
             ])
-            melody = torch.from_numpy(melody_np.astype(np.float32))
+        else:
+            melody_np = audio_np.T
         
         # Ensure stereo or mono as expected by model
-        if melody.shape[0] > 2:
-            melody = melody[:2]  # Take first 2 channels
+        if melody_np.shape[0] > 2:
+            melody_np = melody_np[:2]
         
-        # Move to device and add batch dimension if needed
+        # Prepare on CPU, then transfer the conditioning waveform to the model once.
+        melody = torch.from_numpy(np.ascontiguousarray(melody_np, dtype=np.float32))
         melody = melody.unsqueeze(0).to(self.device)
+        self._verify_cuda_tensor(melody, "Conditioning waveform")
+        if on_decoded:
+            on_decoded()
         
         max_duration = float(self.model.max_duration)
-        extend_stride = min(18.0, max_duration * 0.9)
+        extend_stride = get_extend_stride(max_duration)
         strategy = "extended" if duration_s > max_duration else "standard"
         self.model.set_generation_params(
             duration=duration_s,
@@ -399,20 +498,45 @@ class MusicGenInference:
 
         print(f"[ML] Target duration: {duration_s:.2f}s")
         
-        with torch.inference_mode():
-            generated = self.model.generate_with_chroma(
-                descriptions=[None],
-                melody_wavs=melody,
-                melody_sample_rate=model_sr,
-                progress=True,
-            )
+        requested_autocast_dtype = get_requested_autocast_dtype()
+        is_cuda = str(self.device).startswith("cuda")
+        actual_autocast_dtype = requested_autocast_dtype if is_cuda else "none"
+        autocast_fallback_used = False
+
+        def generate_with_dtype(dtype_name: str):
+            with torch.inference_mode(), self._autocast_context(dtype_name):
+                return self.model.generate_with_chroma(
+                    descriptions=[None],
+                    melody_wavs=melody,
+                    melody_sample_rate=model_sr,
+                    progress=True,
+                )
+
+        try:
+            generated = generate_with_dtype(actual_autocast_dtype)
+        except RuntimeError as exc:
+            if not (
+                is_cuda
+                and requested_autocast_dtype == "bf16"
+                and _is_bf16_cuda_kernel_error(exc)
+            ):
+                raise
+            release_cuda_cache(self.device)
+            actual_autocast_dtype = "fp16"
+            autocast_fallback_used = True
+            generated = generate_with_dtype(actual_autocast_dtype)
+
+        self.requested_autocast_dtype = requested_autocast_dtype
+        self.actual_autocast_dtype = actual_autocast_dtype
+        self.autocast_fallback_used = autocast_fallback_used
         
         # Save output
         output_path.parent.mkdir(parents=True, exist_ok=True)
         
         # generated shape: (batch, channels, samples)
         # Save first in batch using soundfile (avoids torchcodec dependency)
-        audio_tensor = generated[0].cpu()
+        audio_tensor = generated[0]
+        self._verify_cuda_tensor(audio_tensor, "MusicGen output")
         target_samples = int(round(duration_s * model_sr))
         current_samples = int(audio_tensor.shape[-1])
         if target_samples > 0 and current_samples != target_samples:
@@ -423,6 +547,11 @@ class MusicGenInference:
                 if pad > max(1, int(model_sr * 0.1)):
                     raise RuntimeError("MusicGen returned audio substantially shorter than the conditioning audio.")
                 audio_tensor = torch.nn.functional.pad(audio_tensor, (0, pad))
+
+        float32 = getattr(torch, "float32", None)
+        if float32 is not None and getattr(audio_tensor, "dtype", float32) != float32:
+            audio_tensor = audio_tensor.float()
+        audio_tensor = audio_tensor.cpu()
 
         # soundfile expects [samples, channels]
         audio_out = audio_tensor.numpy().T
@@ -435,6 +564,9 @@ class MusicGenInference:
             generated_duration_seconds=len(audio_out) / model_sr,
             generation_strategy=strategy,
             extend_stride=extend_stride,
+            requested_autocast_dtype=requested_autocast_dtype,
+            actual_autocast_dtype=actual_autocast_dtype,
+            autocast_fallback_used=autocast_fallback_used,
         )
 
 # Global instances keyed by model and conditioning type. Instances with
@@ -451,15 +583,17 @@ def get_inference_engine(
     """Get or create an inference instance for the model/conditioning pair."""
     global _inference_instances
     soundfont_id = normalize_soundfont_id(soundfont_id)
-    model_name = get_model_config(conditioning_type)["model_name"]
+    model_config = get_model_config(conditioning_type)
+    model_name = model_config["model_name"]
+    device = model_config.get("device", "cpu")
 
     checkpoint_path = get_checkpoint_path(soundfont_id)
     has_soundfont_checkpoint = bool(checkpoint_path and checkpoint_path.is_file())
 
     if has_soundfont_checkpoint:
-        key = (model_name, conditioning_type, soundfont_id, str(checkpoint_path))
+        key = (model_name, conditioning_type, device, soundfont_id, str(checkpoint_path))
     else:
-        key = (model_name, conditioning_type)
+        key = (model_name, conditioning_type, device)
 
     if key not in _inference_instances:
         _inference_instances[key] = MusicGenInference(soundfont_id, conditioning_type)

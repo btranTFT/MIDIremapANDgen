@@ -5,7 +5,8 @@ import json
 import shutil
 import time
 import uuid
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from src.ml_inference import (
     get_device_diagnostics,
     get_inference_engine,
     get_ml_diagnostics,
+    decode_audio_prompt,
     release_cuda_cache,
 )
 from src.schema import (
@@ -36,13 +38,84 @@ from src.soundfonts import get_soundfont_path, list_soundfonts
 
 router = APIRouter()
 _generation_lock = asyncio.Lock()
+_generation_lock_active = False
+_generation_lock_active_job_id: str | None = None
 _jobs: dict[str, dict] = {}
 _job_tasks: set[asyncio.Task] = set()
 
 
 def _set_stage(job: dict | None, stage: str, progress: int, message: str):
     if job is not None:
-        job.update(stage=stage, progress=progress, message=message)
+        job.update(
+            stage=stage,
+            current_stage=stage,
+            progress=progress,
+            message=message,
+            current_message=message,
+        )
+
+
+def _queue_position(job_id: str) -> int | None:
+    waiting_jobs = sorted(
+        (job for job in _jobs.values() if job.get("stage") == "waiting_for_generation_lock"),
+        key=lambda job: job.get("_generation_lock_wait_started", float("inf")),
+    )
+    waiting_index = next(
+        (index for index, job in enumerate(waiting_jobs) if job.get("job_id") == job_id),
+        None,
+    )
+    if waiting_index is None:
+        return None
+    return waiting_index + 1 + int(_generation_lock_active)
+
+
+@asynccontextmanager
+async def _generation_slot(job: dict | None):
+    global _generation_lock_active, _generation_lock_active_job_id
+
+    lock_started = time.perf_counter()
+    if job is not None:
+        job["_generation_lock_wait_started"] = lock_started
+        job["generation_lock_wait_seconds"] = 0.0
+        _set_stage(job, "waiting_for_generation_lock", 25, "Waiting for another ML job")
+
+    async with _generation_lock:
+        waited = time.perf_counter() - lock_started
+        if job is not None:
+            job["generation_lock_wait_seconds"] = waited
+            job.pop("_generation_lock_wait_started", None)
+        _generation_lock_active = True
+        _generation_lock_active_job_id = job.get("job_id") if job is not None else None
+        try:
+            yield waited
+        finally:
+            _generation_lock_active = False
+            _generation_lock_active_job_id = None
+
+
+def _job_response(job: dict) -> dict:
+    response = {key: value for key, value in job.items() if not key.startswith("_")}
+    response["current_stage"] = response.get("stage")
+    response["current_message"] = response.get("message")
+    response.setdefault("generation_lock_wait_seconds", 0.0)
+    response["queue_position"] = None
+    response["active_generation_job_id"] = None
+    if job.get("stage") == "waiting_for_generation_lock":
+        started = job.get("_generation_lock_wait_started")
+        if started is not None:
+            response["generation_lock_wait_seconds"] = max(0.0, time.perf_counter() - started)
+        response["queue_position"] = _queue_position(job["job_id"])
+        response["active_generation_job_id"] = _generation_lock_active_job_id
+        position = response["queue_position"]
+        message = "Waiting for another ML job"
+        if position is not None:
+            message += f" (queue position {position})"
+        active_job_id = response["active_generation_job_id"]
+        if active_job_id:
+            message += f"; active job {active_job_id}"
+        response["message"] = message
+        response["current_message"] = message
+    return response
 
 
 @dataclass
@@ -73,7 +146,7 @@ async def _prepare_conditioning(input_path: Path, soundfont: str, job: dict | No
     timings["baseline_remapping"] = time.perf_counter() - started
     logs.append(log_event("info", "remap", "MIDI remapped to SoundFont"))
 
-    _set_stage(job, "rendering_prompt", 20, "Rendering remapped MIDI to MP3")
+    _set_stage(job, "rendering_conditioning", 20, "Rendering remapped audio")
     started = time.perf_counter()
     audio_path = await asyncio.to_thread(render_midi_to_audio, midi_path, soundfont_path, "mp3", False, 0.35)
     if not audio_path.is_file():
@@ -220,6 +293,7 @@ async def _generate_ml(workspace, input_basename, soundfont, started_at, prepare
             "conditioning_decode": 0.0,
             "musicgen_generation": 0.0,
             "audio_encoding": 0.0,
+            "mp3_decode_seconds": 0.0,
         }
         processing_logs = [
             log_event(
@@ -236,10 +310,26 @@ async def _generate_ml(workspace, input_basename, soundfont, started_at, prepare
         conditioning = await _prepare_conditioning(input_path, soundfont, job, timings)
         processing_logs.extend(conditioning.logs)
 
-        _set_stage(job, "loading_model", 30, "Waiting for the MusicGen model")
-        lock_started = time.perf_counter()
-        async with _generation_lock:
-            timings["generation_lock_wait"] = time.perf_counter() - lock_started
+        _set_stage(job, "decoding_conditioning", 22, "Decoding remapped MP3")
+        decode_started = time.perf_counter()
+        decoded_prompt = await asyncio.to_thread(decode_audio_prompt, conditioning.audio_path)
+        timings["mp3_decode_seconds"] = time.perf_counter() - decode_started
+        timings["conditioning_decode"] = timings["mp3_decode_seconds"]
+        processing_logs.append(log_event(
+            "info",
+            "conditioning",
+            f"Remapped MP3 decoded in {timings['mp3_decode_seconds']:.2f} seconds",
+        ))
+
+        async with _generation_slot(job) as lock_wait:
+            timings["generation_lock_wait"] = lock_wait
+            if job is not None:
+                _set_stage(job, "loading_model", 30, "Loading MusicGen Melody")
+            processing_logs.append(log_event(
+                "info",
+                "queue",
+                f"Generation lock acquired after {lock_wait:.2f} seconds",
+            ))
             stage_started = time.perf_counter()
             inference = await asyncio.to_thread(get_inference_engine, soundfont, conditioning_type="audio")
             await asyncio.to_thread(inference.load_model)
@@ -248,8 +338,9 @@ async def _generate_ml(workspace, input_basename, soundfont, started_at, prepare
                 processing_logs.append(log_event("warn", "checkpoint", checkpoint_warning))
             timings["model_loading"] = time.perf_counter() - stage_started
             device = str(getattr(inference, "device", "cpu"))
+            actual_device = str(getattr(inference, "actual_device", None) or device)
             gpu_before = await asyncio.to_thread(get_device_diagnostics, device)
-            _set_stage(job, "conditioning", 40, "Decoding remapped MP3 for MusicGen")
+            _set_stage(job, "conditioning", 40, "Preparing remapped audio for MusicGen")
             stage_started = time.perf_counter()
             loop = asyncio.get_running_loop()
             decoded_at = [stage_started]
@@ -257,13 +348,16 @@ async def _generate_ml(workspace, input_basename, soundfont, started_at, prepare
             def on_decoded():
                 decoded_at[0] = time.perf_counter()
                 def report():
-                    _set_stage(job, "generating", 50, "Generating audio with MusicGen Melody")
-                    processing_logs.append(log_event("info", "conditioning", "Remapped MP3 decoded for MusicGen"))
+                    _set_stage(job, "generating", 50, "Generating full-length audio")
                     processing_logs.append(log_event("info", "generate", "MusicGen Melody generation started"))
                 loop.call_soon_threadsafe(report)
 
             generation = asyncio.create_task(asyncio.to_thread(
-                inference.generate_from_audio, conditioning.audio_path, output_wav_path, on_decoded
+                inference.generate_from_audio,
+                conditioning.audio_path,
+                output_wav_path,
+                on_decoded,
+                decoded_prompt,
             ))
             try:
                 generated = await asyncio.shield(generation)
@@ -277,9 +371,15 @@ async def _generate_ml(workspace, input_basename, soundfont, started_at, prepare
             except Exception:
                 await asyncio.to_thread(release_cuda_cache, device)
                 raise
-            timings["conditioning_decode"] = decoded_at[0] - stage_started
+            timings["conditioning_prepare_seconds"] = decoded_at[0] - stage_started
             timings["musicgen_generation"] = time.perf_counter() - decoded_at[0]
             gpu_after = await asyncio.to_thread(get_device_diagnostics, device)
+        if generated.autocast_fallback_used:
+            processing_logs.append(log_event(
+                "warn",
+                "autocast",
+                "BF16 CUDA kernel failed; generation was retried once using FP16 autocast.",
+            ))
         processing_logs.append(log_event("info", "encode", "MusicGen audio generated"))
 
         _set_stage(job, "encoding", 85, "Encoding generated audio")
@@ -293,6 +393,16 @@ async def _generate_ml(workspace, input_basename, soundfont, started_at, prepare
         checkpoint_path = get_checkpoint_path(soundfont)
         tool_versions = await asyncio.to_thread(get_tool_versions)
         timings["total_job"] = time.perf_counter() - started_at
+        timings.update({
+            "baseline_remap_seconds": timings["baseline_remapping"],
+            "conditioning_render_seconds": timings["midi_prompt_rendering"],
+            "generation_lock_wait_seconds": timings["generation_lock_wait"],
+            "model_load_seconds": timings["model_loading"],
+            "musicgen_generation_seconds": timings["musicgen_generation"],
+            "audio_encoding_seconds": timings["audio_encoding"],
+            "total_job_seconds": timings["total_job"],
+            "realtime_factor": timings["musicgen_generation"] / max(generated.generated_duration_seconds, 1e-9),
+        })
         provenance = {
             "input_filename": input_basename,
             "mode": "ml",
@@ -310,6 +420,12 @@ async def _generate_ml(workspace, input_basename, soundfont, started_at, prepare
             "model_name": inference.model_name,
             "checkpoint_loaded": inference.checkpoint_loaded,
             "checkpoint_warning": checkpoint_warning,
+            "generation_lock_wait_seconds": timings["generation_lock_wait"],
+            "requested_autocast_dtype": generated.requested_autocast_dtype,
+            "actual_autocast_dtype": generated.actual_autocast_dtype,
+            "autocast_fallback_used": generated.autocast_fallback_used,
+            "execution_device": actual_device,
+            "realtime_factor": timings["realtime_factor"],
             "conditioning_duration_seconds": generated.conditioning_duration_seconds,
             "generated_duration_seconds": generated.generated_duration_seconds,
             "generation_strategy": generated.generation_strategy,
@@ -343,6 +459,12 @@ async def _generate_ml(workspace, input_basename, soundfont, started_at, prepare
             "checkpoint": provenance["checkpoint"],
             "checkpoint_loaded": inference.checkpoint_loaded,
             "timings_seconds": timings,
+            "generation_lock_wait_seconds": timings["generation_lock_wait"],
+            "requested_autocast_dtype": generated.requested_autocast_dtype,
+            "actual_autocast_dtype": generated.actual_autocast_dtype,
+            "autocast_fallback_used": generated.autocast_fallback_used,
+            "execution_device": actual_device,
+            "realtime_factor": timings["realtime_factor"],
             "conditioning_duration_seconds": generated.conditioning_duration_seconds,
             "generated_duration_seconds": generated.generated_duration_seconds,
             "generation_strategy": generated.generation_strategy,
@@ -386,12 +508,13 @@ async def _run_job(job, workspace, input_basename, soundfont, started_at, prepar
         result = await _generate_ml(
             workspace, input_basename, soundfont, started_at, prepared_at, job
         )
-        job.update(status="complete", stage="complete", progress=100, message="Generation complete", result=result)
+        _set_stage(job, "complete", 100, "Generation complete")
+        job.update(status="complete", result=result, queue_position=None)
     except Exception as exc:
         detail = exc.detail if isinstance(exc, HTTPException) else error_body(
             "ML generation failed. Check logs or try again.", code="PROCESSING_ERROR", debug=str(exc)
         )
-        job.update(status="failed", message="Generation failed", error=detail)
+        job.update(status="failed", message="Generation failed", current_message="Generation failed", error=detail)
     finally:
         asyncio.get_running_loop().call_later(1800, _jobs.pop, job["job_id"], None)
 
@@ -421,15 +544,29 @@ async def submit_ml_job(
     )
     prepared_at = time.perf_counter()
     job_id = uuid.uuid4().hex
-    job = {"job_id": job_id, "status": "queued", "stage": "validating", "progress": 0,
-           "message": "Queued for generation", "error": None, "result": None}
+    created_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    job = {
+        "job_id": job_id,
+        "status": "queued",
+        "stage": "queued",
+        "current_stage": "queued",
+        "progress": 0,
+        "message": "Queued for generation",
+        "current_message": "Queued for generation",
+        "created_at": created_at,
+        "queue_position": None,
+        "generation_lock_wait_seconds": 0.0,
+        "active_generation_job_id": None,
+        "error": None,
+        "result": None,
+    }
     _jobs[job_id] = job
     task = asyncio.create_task(_run_job(
         job, workspace, input_basename, soundfont, started_at, prepared_at
     ))
     _job_tasks.add(task)
     task.add_done_callback(_job_tasks.discard)
-    return dict(job)
+    return _job_response(job)
 
 
 @router.get("/remaster_ml/jobs/{job_id}")
@@ -437,4 +574,4 @@ async def get_ml_job(job_id: str):
     job = _jobs.get(job_id)
     if job is None:
         raise HTTPException(404, detail=error_body("ML job not found or expired.", code="JOB_NOT_FOUND"))
-    return dict(job)
+    return _job_response(job)

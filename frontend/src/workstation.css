@@ -128,6 +128,12 @@ h3 { font-size: 12px; font-weight: 700; }
 .ml-diagnostic--ready { color: var(--success); }
 .ml-diagnostic p { display: inline; margin-left: 8px; }
 .progress { color: var(--muted); font-size: 11px; }
+.ml-job-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; flex-basis: 100%; }
+.ml-job-status__progress { display: grid; grid-template-columns: auto minmax(140px, 1fr); align-items: center; gap: 3px 8px; min-width: 220px; }
+.ml-job-status__progress progress { grid-column: 1 / -1; width: min(100%, 360px); height: 7px; accent-color: var(--success); }
+.ml-job-status__queue { display: flex; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font: 10px 'IBM Plex Mono', monospace; }
+.ml-job-status__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ml-job-status__actions button { min-height: 28px; font-size: 11px; }
 
 /* Collapsible log console */
 .app-main__logs { background: var(--card-bg); border: 1px solid var(--border-subtle); border-radius: 4px; }

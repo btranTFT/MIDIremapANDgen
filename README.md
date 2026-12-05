@@ -210,6 +210,18 @@ To use the **ML** mode in the app:
 
 In the frontend, select **ML (MusicGen)**, upload a MIDI file, and select a soundfont. The generated length follows the remapped MP3; longer audio uses extended generation and may take substantially more time and memory. The remapped MIDI and conditioning MP3 can be downloaded from the result. LAME is required for MP3 encoding and decoding.
 
+Extended generation uses an 18-second continuation stride by default. Set `MUSICGEN_EXTEND_STRIDE=24` to test a larger stride on long files; this can reduce generation time, with a possible slight loss of continuity at extension boundaries. The stride never shortens the output, which remains matched to the full conditioning MP3 duration. Job metadata reports phase timings and a generation realtime factor (`MusicGen seconds / output-audio seconds`; values below 1 are faster than realtime).
+
+CUDA autocast defaults to `MUSICGEN_AUTOCAST_DTYPE=fp16`. FP16 is the recommended default for this AudioCraft/MusicGen Melody path because some fused CUDA LSTM kernels do not support BF16. BF16 is experimental and must be explicitly opted into with `MUSICGEN_AUTOCAST_DTYPE=bf16`; `none` disables autocast. If an explicit BF16 run hits a recognized BF16 CUDA-kernel error, it retries once with FP16 and records the fallback in provenance and logs.
+
+For a reproducible real-GPU benchmark, run from the repository root in an environment with CUDA-enabled PyTorch, AudioCraft, FluidSynth, LAME, and the selected checkpoint installed. The default performs an unmeasured warm-up generation for each stride, then records one measured generation. Compare the default and larger stride with:
+
+```bash
+python scripts/benchmark_ml.py path/to/input.mid --soundfont nds --checkpoint checkpoints/best_model_nds.pt --extend-stride 18 24 --output-dir results/ml-benchmark
+```
+
+Replace `path/to/input.mid` with the MIDI to benchmark. The script writes conditioning assets, generated WAV/MP3 files, and `benchmark_results.json` to the output directory. It records preprocessing, lock, load, generation, encoding, total, and realtime-factor metrics per stride; warm-up time is recorded separately and excluded from measured total time.
+
 Checkpoints must match the configured MusicGen Melody architecture. An incompatible checkpoint fails with `CHECKPOINT_INCOMPATIBLE`; retrain it from the same Melody architecture. For testing only, set `MUSICGEN_ALLOW_BASE_FALLBACK=true` to use the base Melody model instead, with a warning and explicit provenance.
 
 Training (local or Colab) is documented in `MLtraining/` and uses the scripts in `MLtraining/` and `MLcolabtraining/`.
@@ -266,6 +278,8 @@ CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
 # MUSICGEN_TOP_K=250
 # MUSICGEN_TOP_P=0.0
 # MUSICGEN_TEMPERATURE=1.0
+# MUSICGEN_EXTEND_STRIDE=18
+# MUSICGEN_AUTOCAST_DTYPE=fp16
 ```
 
 **`frontend/.env.example` content:**
@@ -301,7 +315,7 @@ Environment variables:
 
 - **`BUILD_MODE`**: Set to `"commercial"` to disable GPL soundfonts
 
-- **ML config** (optional): `MUSICGEN_CHECKPOINT_PATH`, `MUSICGEN_MELODY_MODEL_NAME`, `MUSICGEN_ALLOW_BASE_FALLBACK`, `MUSICGEN_DEVICE`, `MUSICGEN_TOP_K`, `MUSICGEN_TOP_P`, `MUSICGEN_TEMPERATURE`. The melody model is used for MIDI-conditioned generation.
+- **ML config** (optional): `MUSICGEN_CHECKPOINT_PATH`, `MUSICGEN_MELODY_MODEL_NAME`, `MUSICGEN_ALLOW_BASE_FALLBACK`, `MUSICGEN_DEVICE`, `MUSICGEN_TOP_K`, `MUSICGEN_TOP_P`, `MUSICGEN_TEMPERATURE`, `MUSICGEN_EXTEND_STRIDE`, `MUSICGEN_AUTOCAST_DTYPE`. The melody model is used for MIDI-conditioned generation; the default continuation stride is 18 seconds and CUDA autocast defaults to recommended FP16.
 
 **Example `backend/.env`:**
 ```bash

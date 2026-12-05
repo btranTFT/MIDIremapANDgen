@@ -50,10 +50,17 @@ export interface MlJobSubmission {
 
 export interface MlJobStatus {
   job_id: string;
-  status: 'queued' | 'running' | 'complete' | 'failed';
-  stage: 'validating' | 'remapping' | 'loading_model' | 'rendering_prompt' | 'conditioning' | 'generating' | 'encoding' | 'complete';
+  status: 'queued' | 'running' | 'complete' | 'failed' | 'expired';
+  stage: 'validating' | 'queued' | 'remapping' | 'rendering_conditioning' | 'decoding_conditioning' | 'waiting_for_generation_lock' | 'loading_model' | 'conditioning' | 'generating' | 'encoding' | 'complete';
   progress: number;
   message: string;
+  current_stage?: MlJobStatus['stage'];
+  current_message?: string;
+  created_at?: string;
+  queue_position?: number | null;
+  generation_lock_wait_seconds?: number;
+  active_generation_job_id?: string | null;
+  last_polled_at?: string;
   error: { detail?: string; code?: string; debug?: string; headline?: string; next_step?: string } | string | null;
   result: (RemasterResult & { logs?: Array<{ ts?: string; level?: string; step?: string; message?: string; debug?: string }> }) | null;
 }
@@ -124,52 +131,97 @@ export class ApiError extends Error {
   }
 }
 
+export interface MlJobPollCallbacks {
+  onUpdate: (job: MlJobStatus) => void;
+  onPollingChange?: (polling: boolean) => void;
+  onRetry?: (error: unknown | null) => void;
+  onRefreshAvailable?: (refresh: (() => void) | null) => void;
+}
+
 export async function pollMlJob(
   jobId: string,
   signal: AbortSignal,
-  onUpdate: (job: MlJobStatus) => void,
-): Promise<NonNullable<MlJobStatus['result']>> {
-  while (!signal.aborted) {
-    let job: MlJobStatus;
-    try {
-      job = await request<MlJobStatus>(`/api/remaster_ml/jobs/${encodeURIComponent(jobId)}`, {
-        signal,
-        timeoutMs: 10000,
-      });
-    } catch (error) {
-      if (error instanceof ApiError && error.statusCode === 404) {
-        throw new ApiError('The ML job expired before the result was retrieved. Please run it again.');
-      }
-      throw error;
+  callbacks: MlJobPollCallbacks,
+  intervalMs = 1000,
+): Promise<MlJobStatus> {
+  let refreshRequested = false;
+  let wakePoll: (() => void) | null = null;
+  const requestRefresh = () => {
+    refreshRequested = true;
+    wakePoll?.();
+  };
+  const waitForNextPoll = () => {
+    if (signal.aborted) return Promise.reject(new DOMException('Polling stopped', 'AbortError'));
+    if (refreshRequested) {
+      refreshRequested = false;
+      return Promise.resolve();
     }
-    if (signal.aborted) throw new DOMException('Polling stopped', 'AbortError');
-    onUpdate(job);
-    if (job.status === 'complete') {
-      if (!job.result) throw new ApiError('The ML job completed without a result.');
-      return job.result;
-    }
-    if (job.status === 'failed') {
-      const error = job.error;
-      const detail = typeof error === 'string' ? error : error?.detail ?? job.message ?? 'ML generation failed.';
-      throw new ApiError(detail, detail, typeof error === 'object' && error ? error.debug : undefined,
-        undefined, undefined, typeof error === 'object' && error ? error.code : undefined,
-        typeof error === 'object' && error ? error.headline : undefined,
-        typeof error === 'object' && error ? error.next_step : undefined);
-    }
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        signal.removeEventListener('abort', abort);
-        resolve();
-      }, 1000);
-      const abort = () => {
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (error?: DOMException) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
-        reject(new DOMException('Polling stopped', 'AbortError'));
+        signal.removeEventListener('abort', abort);
+        wakePoll = null;
+        refreshRequested = false;
+        if (error) reject(error);
+        else resolve();
       };
+      const abort = () => finish(new DOMException('Polling stopped', 'AbortError'));
+      const timer = setTimeout(() => finish(), intervalMs);
+      wakePoll = () => finish();
       signal.addEventListener('abort', abort, { once: true });
       if (signal.aborted) abort();
     });
+  };
+
+  callbacks.onRefreshAvailable?.(requestRefresh);
+  try {
+    while (!signal.aborted) {
+      callbacks.onPollingChange?.(true);
+      let job: MlJobStatus;
+      try {
+        job = await request<MlJobStatus>(`/api/remaster_ml/jobs/${encodeURIComponent(jobId)}`, {
+          signal,
+          timeoutMs: 10000,
+        });
+      } catch (error) {
+        callbacks.onPollingChange?.(false);
+        if (signal.aborted) throw new DOMException('Polling stopped', 'AbortError');
+        if (error instanceof ApiError && error.statusCode === 404) {
+          const expiredMessage = 'The ML job expired before the result was retrieved. Please run it again.';
+          throw new ApiError(
+            expiredMessage,
+            expiredMessage,
+            error.debug,
+            error.requestId,
+            404,
+            'JOB_EXPIRED',
+          );
+        }
+        if (error instanceof ApiError && error.statusCode != null &&
+            error.statusCode !== 408 && error.statusCode !== 429 && error.statusCode < 500) {
+          throw error;
+        }
+        callbacks.onRetry?.(error);
+        await waitForNextPoll();
+        continue;
+      }
+
+      callbacks.onPollingChange?.(false);
+      if (signal.aborted) throw new DOMException('Polling stopped', 'AbortError');
+      callbacks.onRetry?.(null);
+      const updatedJob = { ...job, last_polled_at: new Date().toISOString() };
+      callbacks.onUpdate(updatedJob);
+      if (updatedJob.status === 'complete' || updatedJob.status === 'failed') return updatedJob;
+      await waitForNextPoll();
+    }
+    throw new DOMException('Polling stopped', 'AbortError');
+  } finally {
+    callbacks.onPollingChange?.(false);
+    callbacks.onRefreshAvailable?.(null);
   }
-  throw new DOMException('Polling stopped', 'AbortError');
 }
 
 function getRequestId(response: Response): string | undefined {

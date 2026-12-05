@@ -79,7 +79,11 @@ def test_checkpoint_diagnostics_distinguish_discovery_and_loading(monkeypatch, t
     checkpoint = tmp_path / "best_model_nds.pt"
     checkpoint.touch()
     monkeypatch.setattr(ml_inference, "get_checkpoint_path", lambda style: checkpoint if style == "nds" else None)
-    engine = SimpleNamespace(checkpoint_loaded=False, checkpoint_path=None)
+    engine = SimpleNamespace(
+        soundfont_id="nds",
+        checkpoint_loaded=False,
+        checkpoint_path=None,
+    )
     monkeypatch.setattr(ml_inference, "_inference_instances", {
         ("mock", "text", "nds", str(checkpoint)): engine,
     })

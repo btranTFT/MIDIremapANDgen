@@ -1,6 +1,6 @@
 import React, { useCallback, useState } from 'react';
 
-import { API_BASE, pollMlJob, request, toErrorDisplay, type MlJobStatus, type MlJobSubmission } from './api';
+import { API_BASE, ApiError, pollMlJob, request, toErrorDisplay, type MlJobStatus, type MlJobSubmission } from './api';
 import {
   getChannelDefaultOverride,
   type AdvancedAnalysisResult,
@@ -10,6 +10,7 @@ import { LogsPanel } from './LogsPanel';
 import type { LogEntry } from './LogsPanel';
 import type { RemasterResult } from './ResultPanel';
 import { ResultPanel } from './ResultPanel';
+import { clearActiveMlJob, readActiveMlJob, saveActiveMlJob, type ActiveMlJob } from './mlJobStorage';
 import { SoundfontVisualizerPanel } from './SoundfontVisualizerPanel';
 import {
   UploadPanel,
@@ -59,14 +60,22 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [applyingMidi, setApplyingMidi] = useState(false);
   const [mlJob, setMlJob] = useState<MlJobStatus | null>(null);
+  const [mlRefreshing, setMlRefreshing] = useState(false);
+  const [mlRetrying, setMlRetrying] = useState(false);
+  const [activeMlFilename, setActiveMlFilename] = useState('');
   const mlPolling = React.useRef<AbortController | null>(null);
+  const mlRefresh = React.useRef<(() => void) | null>(null);
   const mlSubmitting = React.useRef(false);
+  const mlRunId = React.useRef(0);
   const [error, setError] = useState<import('./api').ErrorDisplay | null>(null);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
 
   React.useEffect(() => () => {
+    mlRunId.current += 1;
     mlPolling.current?.abort();
+    mlPolling.current = null;
+    mlRefresh.current = null;
   }, []);
 
   React.useLayoutEffect(() => {
@@ -130,6 +139,147 @@ function App() {
     const ts = now.toISOString().slice(0, 23) + 'Z';
     setLogs(prev => [...prev, { timestamp, ts, message, type, step, debug }]);
   }, []);
+
+  const releaseMlPolling = useCallback((controller: AbortController, runId: number) => {
+    if (mlPolling.current !== controller || mlRunId.current !== runId) return false;
+    mlPolling.current = null;
+    mlRefresh.current = null;
+    mlSubmitting.current = false;
+    setLoading(false);
+    setMlRefreshing(false);
+    setMlRetrying(false);
+    return true;
+  }, []);
+
+  const startMlPolling = useCallback((activeJob: ActiveMlJob, controller: AbortController, runId: number) => {
+    let lastStatus = activeJob.last_status ?? {
+      job_id: activeJob.job_id,
+      status: 'queued' as const,
+      stage: 'queued' as const,
+      progress: 0,
+      message: 'Queued for generation',
+      error: null,
+      result: null,
+    };
+    const ownsPolling = () => mlPolling.current === controller && mlRunId.current === runId;
+
+    void pollMlJob(activeJob.job_id, controller.signal, {
+      onUpdate: job => {
+        if (!ownsPolling()) return;
+        lastStatus = job;
+        setMlJob(job);
+        setMlRetrying(false);
+        saveActiveMlJob({ ...activeJob, last_status: job });
+
+        if (job.status === 'complete') {
+          clearActiveMlJob(job.job_id);
+          if (!job.result) {
+            const display = toErrorDisplay(new ApiError('The ML job completed without a result.'));
+            setError(display);
+            setMlJob({ ...job, message: display.detail });
+            addLog(display.detail, 'error', 'generate');
+          } else {
+            setResult(job.result);
+            setError(null);
+            if (Array.isArray(job.result.logs) && job.result.logs.length > 0) {
+              const mapped = job.result.logs
+                .filter(event => event && typeof event.message === 'string')
+                .map(event => ({
+                  ts: event.ts ?? '',
+                  message: event.message ?? 'Unknown message',
+                  level: (event.level === 'warn' ? 'warn' : event.level === 'error' ? 'error' : 'info') as LogEntry['level'],
+                  step: event.step ?? '',
+                  debug: event.debug,
+                }));
+              setLogs(previous => [...previous, ...mapped]);
+            }
+            addLog('Remaster complete.', 'success');
+          }
+          releaseMlPolling(controller, runId);
+          return;
+        }
+
+        if (job.status === 'failed') {
+          clearActiveMlJob(job.job_id);
+          const failure = job.error;
+          const detail = typeof failure === 'string'
+            ? failure
+            : failure?.detail ?? job.message ?? 'ML generation failed.';
+          const debug = typeof failure === 'object' && failure ? failure.debug : undefined;
+          const display = toErrorDisplay(new ApiError(
+            detail,
+            detail,
+            debug,
+            undefined,
+            500,
+            typeof failure === 'object' && failure ? failure.code : undefined,
+            typeof failure === 'object' && failure ? failure.headline : undefined,
+            typeof failure === 'object' && failure ? failure.next_step : undefined,
+          ));
+          setError(display);
+          addLog(`ML job failed: ${detail}`, 'error', 'generate', debug);
+          releaseMlPolling(controller, runId);
+        }
+      },
+      onPollingChange: polling => {
+        if (ownsPolling()) setMlRefreshing(polling);
+      },
+      onRetry: error => {
+        if (ownsPolling()) setMlRetrying(error !== null);
+      },
+      onRefreshAvailable: refresh => {
+        if (ownsPolling()) mlRefresh.current = refresh;
+      },
+    }).catch(error => {
+      if (!ownsPolling()) return;
+      const expired = error instanceof ApiError && error.statusCode === 404;
+      const display = toErrorDisplay(error);
+      const terminalJob: MlJobStatus = {
+        ...lastStatus,
+        status: expired ? 'expired' : 'failed',
+        message: display.detail,
+        error: { detail: display.detail, debug: display.debug, code: expired ? 'JOB_EXPIRED' : undefined },
+      };
+      setMlJob(terminalJob);
+      setError(display);
+      clearActiveMlJob(activeJob.job_id);
+      addLog(display.detail, 'error', expired ? 'poll' : 'generate', display.debug);
+      releaseMlPolling(controller, runId);
+    });
+  }, [addLog, releaseMlPolling]);
+
+  const refreshMlJobStatus = useCallback(() => {
+    mlRefresh.current?.();
+  }, []);
+
+  React.useEffect(() => {
+    const activeJob = readActiveMlJob();
+    if (!activeJob) return;
+    const allowedSoundfonts: SoundfontId[] = ['snes', 'gba', 'nds', 'wii'];
+    const restoredSoundfont = allowedSoundfonts.includes(activeJob.soundfont as SoundfontId)
+      ? activeJob.soundfont as SoundfontId
+      : 'snes';
+    mlPolling.current?.abort();
+    const controller = new AbortController();
+    const runId = ++mlRunId.current;
+    mlPolling.current = controller;
+    mlSubmitting.current = true;
+    setMode('ml');
+    setSoundfont(restoredSoundfont);
+    setActiveMlFilename(activeJob.filename);
+    setMlJob(activeJob.last_status ?? {
+      job_id: activeJob.job_id,
+      status: 'running',
+      stage: 'queued',
+      progress: 0,
+      message: 'Recovering existing ML job status',
+      error: null,
+      result: null,
+    });
+    setLoading(true);
+    setError(null);
+    startMlPolling(activeJob, controller, runId);
+  }, [startMlPolling]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -214,10 +364,15 @@ function App() {
       return;
     }
     mlPolling.current?.abort();
+    const runId = mode === 'ml' ? ++mlRunId.current : mlRunId.current;
     const controller = mode === 'ml' ? new AbortController() : null;
     mlPolling.current = controller;
     if (controller) mlSubmitting.current = true;
+    let handedOffToPoller = false;
     setMlJob(null);
+    setMlRefreshing(false);
+    setMlRetrying(false);
+    setActiveMlFilename(file.name);
     setLoading(true);
     setError(null);
     setResult(null);
@@ -266,19 +421,38 @@ function App() {
             debug?: string;
           }>;
         };
-      let data: ResultWithLogs;
       if (controller) {
         const submission = await request<MlJobSubmission>(endpoint, {
           method: 'POST', body: formData, timeoutMs: 120000, signal: controller.signal,
         });
         if (!submission.job_id) throw new Error('Invalid response: missing job_id');
-        if (controller.signal.aborted) return;
-        setMlJob({ job_id: submission.job_id, status: 'queued', stage: 'validating', progress: 0,
-          message: 'Queued for generation', error: null, result: null });
-        data = await pollMlJob(submission.job_id, controller.signal, setMlJob);
-      } else {
-        data = await request<ResultWithLogs>(endpoint, { method: 'POST', body: formData, timeoutMs });
+        if (controller.signal.aborted || mlRunId.current !== runId) return;
+        const queuedJob: MlJobStatus = {
+          job_id: submission.job_id,
+          status: 'queued',
+          stage: 'queued',
+          progress: 0,
+          message: 'Queued for generation',
+          error: null,
+          result: null,
+        };
+        const activeJob: ActiveMlJob = {
+          job_id: submission.job_id,
+          submitted_at: new Date().toISOString(),
+          soundfont,
+          filename: file.name,
+          last_status: queuedJob,
+        };
+        saveActiveMlJob(activeJob);
+        setMlJob(queuedJob);
+        handedOffToPoller = true;
+        startMlPolling(activeJob, controller, runId);
+        return;
       }
+
+      const data: ResultWithLogs = await request<ResultWithLogs>(endpoint, {
+        method: 'POST', body: formData, timeoutMs,
+      });
 
       // Ensure required fields exist before setting result
       if (!data.request_id) {
@@ -314,7 +488,7 @@ function App() {
         addLog(`Audio warning: ${data.audio_error}`, 'warning', 'encode');
       }
     } catch (err) {
-      if (controller?.signal.aborted) return;
+      if (controller?.signal.aborted || (controller && mlRunId.current !== runId)) return;
       // Debug logging: log error details
       console.error('[Remaster] Request failed:', err);
       if (err instanceof Error) {
@@ -325,12 +499,17 @@ function App() {
       setError(display);
       addLog(display.detail, 'error', undefined, display.debug);
     } finally {
-      if (!controller || mlPolling.current === controller) {
-        if (controller) {
+      if (controller) {
+        if (!handedOffToPoller && mlPolling.current === controller && mlRunId.current === runId) {
           mlPolling.current = null;
+          mlRefresh.current = null;
           mlSubmitting.current = false;
+          setMlRefreshing(false);
+          setMlRetrying(false);
+          if (!controller.signal.aborted) setLoading(false);
         }
-        if (!controller?.signal.aborted) setLoading(false);
+      } else {
+        setLoading(false);
       }
     }
   };
@@ -465,6 +644,10 @@ function App() {
             selectedSoundfont={soundfont}
             loading={loading || applyingMidi}
             mlJob={mlJob}
+            mlRefreshing={mlRefreshing}
+            mlRetrying={mlRetrying}
+            activeMlFilename={activeMlFilename}
+            onRefreshStatus={refreshMlJobStatus}
             resolveUrl={resolveUrl}
             onPlaybackTimeChange={setPlaybackTime}
           />

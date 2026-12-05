@@ -23,6 +23,8 @@ export interface ProvenanceMetadata {
   generated_duration_seconds?: number;
   generation_strategy?: string;
   extend_stride?: number;
+  generation_lock_wait_seconds?: number;
+  timings_seconds?: Record<string, number>;
   edit_version?: number;
 }
 
@@ -57,8 +59,30 @@ export interface ResultPanelProps {
   selectedSoundfont: SoundfontId;
   loading?: boolean;
   mlJob?: MlJobStatus | null;
+  mlRefreshing?: boolean;
+  mlRetrying?: boolean;
+  activeMlFilename?: string;
+  onRefreshStatus?: () => void;
   resolveUrl: (url?: string | null) => string | undefined;
   onPlaybackTimeChange?: (seconds: number) => void;
+}
+
+const ML_JOB_STAGE_LABELS: Record<MlJobStatus['stage'], string> = {
+  validating: 'Validating upload',
+  queued: 'Queued',
+  remapping: 'Remapping MIDI',
+  waiting_for_generation_lock: 'Waiting for another ML job',
+  rendering_conditioning: 'Rendering remapped audio',
+  decoding_conditioning: 'Decoding remapped MP3',
+  loading_model: 'Loading MusicGen Melody',
+  conditioning: 'Decoding remapped audio',
+  generating: 'Generating full-length audio',
+  encoding: 'Creating final MP3',
+  complete: 'Complete',
+};
+
+function formatDuration(seconds: number): string {
+  return `${seconds.toFixed(1)} seconds`;
 }
 
 const ClassificationsList = React.memo<{
@@ -93,6 +117,10 @@ export function ResultPanel({
   selectedSoundfont,
   loading = false,
   mlJob,
+  mlRefreshing = false,
+  mlRetrying = false,
+  activeMlFilename,
+  onRefreshStatus,
   resolveUrl,
   onPlaybackTimeChange,
 }: ResultPanelProps) {
@@ -112,6 +140,8 @@ export function ResultPanel({
   const resultSoundfont = result?.soundfont ?? result?.prompt_soundfont ?? result?.metadata?.style;
   const isStale = Boolean(resultSoundfont && resultSoundfont.toLowerCase() !== selectedSoundfont);
   const isMlResult = result?.method === 'musicgen_ml' || result?.metadata?.mode === 'ml';
+  const generationLockWait = result?.metadata?.generation_lock_wait_seconds ??
+    result?.metadata?.timings_seconds?.generation_lock_wait;
 
   // Reset unavailable state when result changes
   useEffect(() => {
@@ -177,10 +207,53 @@ export function ResultPanel({
         </span>
       </div>
       {mlJob && (
-        <div className="result-section" role="status" aria-live="polite">
-          <strong>{mlJob.status === 'queued' ? 'Queued' : mlJob.stage.replace(/_/g, ' ')}</strong>
-          <p>{mlJob.message} ({Math.round(mlJob.progress)}%)</p>
-          <progress value={mlJob.progress} max={100} aria-label="Approximate ML job progress" />
+        <div className="result-section ml-job-status" role="status" aria-live="polite">
+          <div className="ml-job-status__progress">
+            <strong>
+              {mlJob.status === 'queued'
+                ? 'Queued'
+                : mlJob.status === 'failed'
+                  ? `Failed · ${ML_JOB_STAGE_LABELS[mlJob.current_stage ?? mlJob.stage]}`
+                  : mlJob.status === 'expired'
+                    ? `Expired · ${ML_JOB_STAGE_LABELS[mlJob.current_stage ?? mlJob.stage]}`
+                    : ML_JOB_STAGE_LABELS[mlJob.current_stage ?? mlJob.stage]}
+            </strong>
+            <p>{mlJob.current_message ?? mlJob.message} ({Math.round(mlJob.progress)}%)</p>
+            <progress value={mlJob.progress} max={100} aria-label="ML job progress" />
+          </div>
+          {mlJob.stage === 'waiting_for_generation_lock' && (
+            <div className="ml-job-status__queue">
+              {mlJob.queue_position != null && <span>Queue position: {mlJob.queue_position}</span>}
+              {mlJob.generation_lock_wait_seconds != null && (
+                <span>Lock wait: {formatDuration(mlJob.generation_lock_wait_seconds)}</span>
+              )}
+              <span>
+                {mlJob.active_generation_job_id
+                  ? `Active job: ${mlJob.active_generation_job_id}`
+                  : 'Another ML generation is active'}
+              </span>
+            </div>
+          )}
+          {activeMlFilename && <p className="hint">File: {activeMlFilename}</p>}
+          {mlJob.last_polled_at && (
+            <time className="hint" dateTime={mlJob.last_polled_at}>
+              Last polled {new Date(mlJob.last_polled_at).toLocaleTimeString()}
+            </time>
+          )}
+          {(mlJob.status === 'queued' || mlJob.status === 'running') && (
+            <div className="ml-job-status__actions">
+              <span className="hint" aria-live="polite">
+                {mlRetrying
+                  ? 'Status check failed; retrying...'
+                  : mlRefreshing
+                    ? 'Refreshing job status...'
+                    : 'Waiting for the next status check'}
+              </span>
+              <button type="button" onClick={onRefreshStatus}>
+                Refresh status
+              </button>
+            </div>
+          )}
         </div>
       )}
       {error && (
@@ -318,6 +391,9 @@ export function ResultPanel({
                 {result.metadata?.checkpoint_warning && (
                   <p className="warning" role="status">{result.metadata.checkpoint_warning}</p>
                 )}
+                {generationLockWait != null && (
+                  <p>Generation lock wait: <strong>{formatDuration(generationLockWait)}</strong></p>
+                )}
               </>
             )}
             <p>Selected soundfont for the next operation: <strong>{selectedSoundfont.toUpperCase()}</strong></p>
@@ -386,6 +462,12 @@ export function ResultPanel({
                         <>
                           <dt>Checkpoint</dt>
                           <dd>{result.metadata.checkpoint}</dd>
+                        </>
+                      )}
+                      {generationLockWait != null && (
+                        <>
+                          <dt>Generation lock wait</dt>
+                          <dd>{formatDuration(generationLockWait)}</dd>
                         </>
                       )}
                       {result.metadata.model_name != null && (
