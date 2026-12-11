@@ -76,6 +76,28 @@ npm run dev
 
 Then open **http://localhost:3000** in your browser.
 
+### Optional: one-command development launchers
+
+The repository also includes launchers that create the backend virtual environment,
+install baseline dependencies, start both servers, and warn if FluidSynth or
+LAME is missing.
+
+Windows:
+
+```powershell
+.\scripts\start.ps1
+# Add optional ML dependencies:
+.\scripts\start.ps1 -InstallML
+```
+
+macOS/Linux:
+
+```bash
+bash scripts/start.sh
+# Add optional ML dependencies:
+INSTALL_ML=1 bash scripts/start.sh
+```
+
 ---
 
 ## Project layout
@@ -151,14 +173,28 @@ MIDIremapANDgen/
 
 ### Running tests
 
-From the `backend` directory with the venv active:
+Frontend tests and the production build:
 
 ```bash
-# All tests (skips slow integration tests by default)
+cd frontend
+npm test
+npm run build
+```
+
+Core backend tests run from `backend` with the venv active:
+
+```bash
 python -m pytest tests/ -v -m "not slow"
 
 # Include slow tests (requires FluidSynth + LAME on PATH)
 python -m pytest tests/ -v
+```
+
+The survey, prepared-audio, and objective-evaluation tests use optional audio
+analysis dependencies. Install them into the backend Python 3.11 environment:
+
+```bash
+python -m pip install -r evaluation/requirements-evaluation.txt
 ```
 
 ### Evaluation metrics
@@ -299,11 +335,8 @@ VITE_API_BASE=http://localhost:8001
 ### Backend
 
 Create `backend/.env` (copy from `backend/.env.example` or use the template above).
-
-**Note**: The backend reads environment variables via `os.getenv()`. To use `.env` files:
-- Set env vars as system environment variables, OR
-- Use a process manager (systemd, Docker, etc.) that loads `.env` files, OR
-- Add `python-dotenv` to `requirements.txt` and load in `api.py` (optional convenience)
+The backend loads it automatically with `python-dotenv`; system environment
+variables are also supported.
 
 Environment variables:
 
@@ -441,7 +474,7 @@ ML installation, use `INSTALL_ML=1 bash scripts/start.sh` on macOS/Linux or
 **Symptoms**: ML button disabled, backend logs show "ML router not available"
 
 **Solutions**:
-- Install ML dependencies: `pip install torch torchaudio audiocraft` (requires Python 3.11+)
+- Install optional packages: `pip install -r requirements-ml.txt`, then install AudioCraft from source (see [Optional: ML generation](#optional-ml-generation))
 - Check backend logs for import errors
 - Verify AudioCraft installation: `python -c "from audiocraft.models import MusicGen; print('OK')"`
 - ML mode works without checkpoints (uses base MusicGen model), but checkpoints improve style matching
@@ -496,6 +529,22 @@ ML installation, use `INSTALL_ML=1 bash scripts/start.sh` on macOS/Linux or
 
 Full-length generation can take considerable time and memory, especially on CPU.
 Check GPU availability or try Baseline mode for long files.
+
+---
+
+## Audit status
+
+As of the latest repository audit:
+
+- Frontend unit tests and the production TypeScript/Vite build pass.
+- Backend audit run: 283 tests pass, 5 survey-FAD tests fail in a baseline environment without Torch/embedding support, and 4 slow tests are deselected.
+- Core backend tests should be run from `backend` with the project virtual environment active.
+- Audio-survey and objective-evaluation tests require `evaluation/requirements-evaluation.txt` plus external audio tools such as FFmpeg and LAME when the relevant tests execute them.
+- SNES, GBA, NDS, and Wii are the supported runtime soundfonts. PS2 scripts and assets are historical research material, not a runtime style.
+- ML checkpoints are optional. The base MusicGen Melody model can run when no compatible checkpoint is found.
+- The ML API includes asynchronous job submission and status polling; submitted-job state is currently in-process and is not durable across backend restarts.
+
+See [docs/improvement-roadmap.md](docs/improvement-roadmap.md) for planned work.
 
 ---
 

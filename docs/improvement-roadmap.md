@@ -1,16 +1,18 @@
 # Improvement roadmap
 
-This roadmap records follow-up work for the MIDI Remaster Lab architecture. The
-current baseline and ML endpoints remain synchronous request/response APIs.
+This roadmap records follow-up work for the MIDI Remaster Lab architecture.
+Baseline remaster endpoints remain synchronous. ML remastering also provides
+submitted-job endpoints for polling, while the original synchronous ML endpoint
+remains available for compatibility.
 
 ## Priority 1: reliability and responsiveness
 
 ### Asynchronous generation jobs and progress polling
 
-- Add a job submission endpoint that returns a job identifier immediately.
-- Persist job state and expose progress, stage, errors, and result URLs through a
-  polling endpoint.
-- Keep the existing synchronous endpoints during migration for compatibility.
+- Implemented: `POST /api/remaster_ml/jobs` submits an ML job and returns a job identifier.
+- Implemented: `GET /api/remaster_ml/jobs/{job_id}` exposes status, progress, metadata, and results.
+- The synchronous `POST /api/remaster_ml` endpoint remains available for compatibility.
+- Follow-up: persist jobs outside process memory, add cancellation, and support durable restarts.
 
 ### MIDI recording and capture
 
